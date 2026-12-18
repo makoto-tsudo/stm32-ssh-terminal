@@ -1,0 +1,47 @@
+[package]
+name = "stm32-ssh-terminal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32h753zi", "time-driver-tim2", "exti", "unstable-pac"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5.2", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "udp", "dns", "dhcpv4", "dhcpv4-hostname", "medium-ethernet", "proto-ipv4", "auto-icmp-echo-reply"] }
+embassy-sync = { version = "0.9.0", features = ["defmt"] }
+embassy-futures = "0.1.2"
+
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"
+panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+embedded-io-async = "0.7.0"
+heapless = { version = "0.9", default-features = false }
+static_cell = "2"
+sunset = "0.6"
+sunset-async = "0.6"
+getrandom = "0.4"
+ed25519-dalek = { version = "3.0", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1", default-features = false }
+subtle = { version = "2.6", default-features = false }
+
+[profile.dev]
+codegen-units = 1
+debug = 2
+debug-assertions = true
+incremental = false
+opt-level = "s"
+overflow-checks = true
+
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+incremental = false
+lto = "fat"
+opt-level = "s"
+overflow-checks = false

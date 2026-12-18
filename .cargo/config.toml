@@ -1,0 +1,10 @@
+[target.thumbv7em-none-eabihf]
+runner = "probe-rs run --chip STM32H753ZITx"
+# getrandom (used by sunset SSH) is routed to the STM32 hardware RNG (src/rng.rs).
+rustflags = ['--cfg', 'getrandom_backend="custom"']
+
+[build]
+target = "thumbv7em-none-eabihf" # Cortex-M7F
+
+[env]
+DEFMT_LOG = "info"
