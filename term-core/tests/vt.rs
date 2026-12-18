@@ -237,6 +237,20 @@ fn cursor_visibility_and_origin_mode() {
 }
 
 #[test]
+fn colon_form_colours() {
+    let mut v = Vt::new();
+    // 38:2::r:g:b (empty colour-space id), 48:2:r:g:b, 38:5:n, then a plain
+    // parameter after the sub-parameters.
+    v.feed(b"\x1b[38:2::255:0:0;48:2:0:0:255mA\x1b[38:5:2;49mB");
+    let a = v.cell(0, 0);
+    assert_eq!((a.fg, a.bg), (9, 12));
+    assert_eq!(v.cell(0, 1).fg, 2);
+    // Sub-parameters of other attributes are skipped, not read as attributes.
+    v.feed(b"\x1b[0;4:1mC");
+    assert_eq!(v.cell(0, 2).fg, vt::DEFAULT_FG);
+}
+
+#[test]
 fn huge_256_colour_index_is_ignored() {
     let mut v = Vt::new();
     v.feed(b"\x1b[31m\x1b[38;5;7000mA\x1b[48;5;65535;1mB");

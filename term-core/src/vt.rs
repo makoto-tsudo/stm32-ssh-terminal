@@ -111,6 +111,8 @@ pub struct Vt {
     private: u8,
     /// CSI with intermediate bytes (`CSI ... $ r`): not supported, ignored.
     intermediate: bool,
+    /// Bit i: parameter i followed a ':' (a sub-parameter, e.g. `38:2::r:g:b`).
+    sub: u16,
     utf8_need: u8,
     utf8_cp: u32,
     /// Smallest code point the current UTF-8 sequence may encode
@@ -153,6 +155,7 @@ impl Vt {
             nparams: 0,
             private: 0,
             intermediate: false,
+            sub: 0,
             utf8_need: 0,
             utf8_cp: 0,
             utf8_min: 0,
@@ -514,6 +517,7 @@ impl Vt {
                 self.nparams = 0;
                 self.private = 0;
                 self.intermediate = false;
+                self.sub = 0;
             }
             // OSC, DCS, SOS, PM, APC: strings up to ST / BEL, not used.
             b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Osc,
@@ -554,6 +558,9 @@ impl Vt {
                 }
                 if self.nparams < MAX_PARAMS {
                     self.nparams += 1;
+                    if b == b':' {
+                        self.sub |= 1 << (self.nparams - 1);
+                    }
                 }
             }
             b'?' | b'>' | b'=' | b'<' => self.private = b,
@@ -758,11 +765,38 @@ impl Vt {
         }
     }
 
+    /// Number of sub-parameters (`:`-separated) right after parameter `i`.
+    fn subparams(&self, i: usize) -> usize {
+        (i + 1..self.nparams).take_while(|&k| self.sub & (1 << k) != 0).count()
+    }
+
     fn sgr(&mut self) {
         let count = self.nparams.max(1);
         let mut i = 0;
         while i < count {
             let p = self.params[i];
+            let nsub = self.subparams(i);
+            if nsub > 0 {
+                // Colon form: `38:5:n`, `38:2:r:g:b` or `38:2:cs:r:g:b` (with
+                // a colour-space id, usually empty). Other attributes with
+                // sub-parameters (`4:3` curly underline) are not rendered.
+                if p == 38 || p == 48 {
+                    let g = |k: usize| self.params[i + k];
+                    let color = match g(1) {
+                        5 if nsub >= 2 => xterm256_to_16(g(2)),
+                        2 if nsub >= 5 => Some(rgb_to_16(g(3), g(4), g(5))),
+                        2 if nsub >= 4 => Some(rgb_to_16(g(2), g(3), g(4))),
+                        _ => None,
+                    };
+                    match (color, p) {
+                        (Some(c), 38) => self.pen.fg = c,
+                        (Some(c), _) => self.pen.bg = c,
+                        (None, _) => {}
+                    }
+                }
+                i += 1 + nsub;
+                continue;
+            }
             match p {
                 0 => self.pen = Pen::DEFAULT,
                 1 => self.pen.bold = true,
