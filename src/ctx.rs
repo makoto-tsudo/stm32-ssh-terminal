@@ -27,6 +27,10 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Time for a last message to leave before the network or board changes
 /// under it (address change, reboot).
 pub const DRAIN_DELAY: Duration = Duration::from_millis(300);
+/// Longest wait for a closing socket to send its last segment / RST.
+/// `TcpSocket::flush` never finishes if the peer has vanished (the RST
+/// waits for an ARP reply that never comes), so it must be bounded.
+pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub type Hostname = String<HOSTNAME_MAX>;
 
@@ -154,6 +158,16 @@ impl Ctx {
         Timer::after(DRAIN_DELAY).await;
         self.stack.set_config_v4(ipv4_config(ip));
         set_net_static(ip.is_some());
+    }
+
+    /// Restart the DHCP client (to announce a new hostname), unless another
+    /// session switched to a static address meanwhile: the mode is checked
+    /// after `DRAIN_DELAY`, with no await between check and switch.
+    pub async fn restart_dhcp(&self) {
+        Timer::after(DRAIN_DELAY).await;
+        if !net_is_static() {
+            self.stack.set_config_v4(ipv4_config(None));
+        }
     }
 }
 

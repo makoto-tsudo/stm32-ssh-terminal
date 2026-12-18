@@ -22,7 +22,7 @@ use term_core::sshargs::{self, Target};
 use zeroize::Zeroize;
 
 use crate::config::{KnownHost, PASSWORD_MAX};
-use crate::ctx::{Ctx, TCP_BUF, tune_tcp};
+use crate::ctx::{Ctx, FLUSH_TIMEOUT, TCP_BUF, tune_tcp};
 use crate::hostkey::fingerprint;
 use crate::shell::{Term, read_line};
 
@@ -83,8 +83,12 @@ pub async fn run<'a, T: Read + Write>(
 
     let outcome = session(t, ctx, &target, &mut socket).await;
     socket.abort();
-    let _ = socket.flush().await;
+    // Bounded: a vanished peer would keep flush() (and this shell) waiting.
+    let _ = with_timeout(FLUSH_TIMEOUT, socket.flush()).await;
 
+    // The remote program may have left modes set (scroll region, hidden
+    // cursor, line-drawing charset...), e.g. when left with the escape key.
+    t.restore_modes().await?;
     match outcome {
         Ok(msg) => t.print(format_args!("\nConnection to {} closed{}.\n", target.host, Msg(msg))).await,
         Err(Fail::Term(e)) => Err(e),
@@ -109,6 +113,9 @@ async fn session<T: Read + Write>(
     let launch = Channel::<NoopRawMutex, ChanInOut<'_>, 1>::new();
     let note = Cell::new(Note::None);
     let session_open = Cell::new(false);
+    // Host key the user accepted for this connection, so a re-key with the
+    // same key works even if it could not be saved to `knownhosts`.
+    let accepted = Cell::new(None);
     let client_key = SignKey::Ed25519(ctx.config.with(crate::config::client_key));
 
     let prog_loop = async {
@@ -121,7 +128,7 @@ async fn session<T: Read + Write>(
                 CliEvent::Hostkey(h) => {
                     let accept = match h.hostkey()? {
                         PubKey::Ed25519(k) => {
-                            check_hostkey(&term, ctx, target, &k.key.0, session_open.get(), &note).await?
+                            check_hostkey(&term, ctx, target, &k.key.0, session_open.get(), &accepted, &note).await?
                         }
                         _ => {
                             note.set(Note::UnsupportedHostKey);
@@ -255,7 +262,8 @@ async fn pump<T: Read + Write>(
     let mut from_term = [0u8; 256];
     let mut from_remote = [0u8; 512];
     loop {
-        match select(t.io.read(&mut from_term), io.read(&mut from_remote)).await {
+        // Through `Term` (not `t.io`): keys typed ahead of the session come first.
+        match select(Read::read(t, &mut from_term), io.read(&mut from_remote)).await {
             Either::First(r) => {
                 let n = r.map_err(Fail::Term)?;
                 if n == 0 {
@@ -287,12 +295,19 @@ async fn check_hostkey<T: Read + Write>(
     target: &Target<'_>,
     key: &[u8; 32],
     session_open: bool,
+    accepted: &Cell<Option<[u8; 32]>>,
     note: &Cell<Note>,
 ) -> Result<bool, Fail<T::Error>> {
+    if accepted.get() == Some(*key) {
+        return Ok(true);
+    }
     let known = ctx.config.with(|s| s.known_host(target.host, target.port).map(|h| h.key));
     let fp = fingerprint(key);
     match known {
-        Some(k) if k == *key => return Ok(true),
+        Some(k) if k == *key => {
+            accepted.set(Some(*key));
+            return Ok(true);
+        }
         Some(_) => {
             note.set(Note::HostKeyChanged);
             if session_open {
@@ -334,6 +349,7 @@ async fn check_hostkey<T: Read + Write>(
         note.set(Note::HostKeyRejected);
         return Ok(false);
     }
+    accepted.set(Some(*key));
 
     let entry = KnownHost {
         host: String::try_from(target.host).unwrap_or_default(),

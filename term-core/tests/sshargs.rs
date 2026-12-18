@@ -23,3 +23,8 @@ fn errors() {
     assert!(p(&"h".repeat(65)).is_err());
     assert!(p(&format!("h {}", "x".repeat(129))).is_err());
 }
+
+#[test]
+fn port_zero_is_rejected() {
+    assert!(parse(["-p", "0", "host"].into_iter(), "me").is_err());
+}

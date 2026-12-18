@@ -132,3 +132,11 @@ fn programmed_length() {
     assert!(programmed_len(&rec) <= n);
     assert_eq!(decode_record(&rec[..programmed_len(&rec)].iter().copied().chain(core::iter::repeat(0xFF)).take(RECORD_MAX).collect::<std::vec::Vec<u8>>()), Ok(sample()));
 }
+
+#[test]
+fn huge_length_field_is_corrupt() {
+    let mut rec = [0u8; RECORD_MAX];
+    encode_record(&sample(), &mut rec).unwrap();
+    rec[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode_record(&rec), Err(RecordError::Corrupt));
+}

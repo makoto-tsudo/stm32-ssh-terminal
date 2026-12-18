@@ -44,7 +44,7 @@ fn era1_timestamps() {
     // 2040-01-01 is past the NTP era rollover (2036-02-07).
     let t = 2_208_988_800u64;
     let ntp = ((t + NTP_UNIX) & 0xFFFF_FFFF) << 32;
-    assert_eq!(sntp::ntp_to_unix_us(ntp), t as i64 * 1_000_000);
+    assert_eq!(sntp::ntp_to_unix_us(ntp), Some(t as i64 * 1_000_000));
 }
 
 #[test]
@@ -80,4 +80,25 @@ fn timezone_parsing() {
     for bad in ["9", "+15:00", "-12:30", "+09:60", "+", "+abc"] {
         assert!(sntp::parse_tz(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn pre_1970_timestamps_are_rejected() {
+    let mut p = reply(7, 0x24, 2, 1_700_000_000);
+    // Receive time in 1969 (second count 0x83AA7E00), transmit time fine.
+    p[32..40].copy_from_slice(&(0x83AA_7E00u64 << 32).to_be_bytes());
+    assert_eq!(sntp::parse(&p, 7), Err(Error::BadTime));
+    assert_eq!(sntp::ntp_to_unix_us(0x8000_0000u64 << 32), None);
+}
+
+#[test]
+fn bogus_receive_time_is_rejected() {
+    let mut p = reply(7, 0x24, 2, 1_700_000_000);
+    p[32..40].copy_from_slice(&(((1_000u64 + NTP_UNIX) << 32).to_be_bytes()));
+    assert_eq!(sntp::parse(&p, 7), Err(Error::BadTime));
+}
+
+#[test]
+fn tz_rejects_non_ascii() {
+    assert!(sntp::parse_tz("+1é1").is_err());
 }

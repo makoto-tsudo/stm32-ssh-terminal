@@ -16,10 +16,18 @@ const _: () = assert!(PASSWORD_MIN == 8 && MAX_AUTH_KEYS == 8);
 pub(super) async fn cmd_passwd<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx) -> Result<(), T::Error> {
     out!(t, "New password: ");
     let Some(mut p1) = read_line::<T, PASSWORD_MAX>(t, false).await? else { return Ok(()) };
-    out!(t, "Retype new password: ");
-    let Some(mut p2) = read_line::<T, PASSWORD_MAX>(t, false).await? else {
-        p1.as_mut_str().zeroize();
-        return Ok(());
+    // Wipe the first entry on every way out, I/O errors included.
+    let second = async {
+        t.write_str("Retype new password: ").await?;
+        read_line::<T, PASSWORD_MAX>(t, false).await
+    }
+    .await;
+    let mut p2 = match second {
+        Ok(Some(p)) => p,
+        other => {
+            p1.as_mut_str().zeroize();
+            return other.map(|_| ());
+        }
     };
     let result = if p1 != p2 {
         Err("passwords do not match")

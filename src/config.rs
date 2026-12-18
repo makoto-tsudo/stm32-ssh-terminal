@@ -125,17 +125,18 @@ impl Store {
     /// Modify the settings and write them to flash. Blocks the executor for
     /// the sector erase (~1-2 s); only used for rare, explicit changes.
     ///
-    /// The closure returns `Err` to abort without saving.
+    /// The closure returns `Err` to abort without saving. The change takes
+    /// effect only once it is in flash: if the write fails, the running
+    /// settings stay as they were.
     pub async fn update<R, E>(&self, f: impl FnOnce(&mut Settings) -> Result<R, E>) -> Result<Result<R, E>, SaveError> {
+        // Held across the write, so no other update can slip in between
+        // the copy below and the commit.
         let mut flash = self.flash.lock().await;
-        let (result, snapshot) = self.settings.lock(|s| {
-            let mut s = s.borrow_mut();
-            let r = f(&mut s);
-            let snap = r.is_ok().then(|| s.clone());
-            (r, snap)
-        });
-        if let Some(snapshot) = snapshot {
-            write_settings(&mut flash, &snapshot)?;
+        let mut new = self.with(Settings::clone);
+        let result = f(&mut new);
+        if result.is_ok() {
+            write_settings(&mut flash, &new)?;
+            self.settings.lock(|s| *s.borrow_mut() = new);
         }
         Ok(result)
     }

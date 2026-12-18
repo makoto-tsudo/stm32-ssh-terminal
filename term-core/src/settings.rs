@@ -393,7 +393,10 @@ pub fn decode_record(rec: &[u8]) -> Result<Settings, RecordError> {
         return Err(RecordError::Missing);
     }
     let len = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
-    let payload = rec.get(HEADER_LEN..HEADER_LEN + len).ok_or(RecordError::Corrupt)?;
+    // checked_add: a corrupt length near u32::MAX must not overflow on
+    // 32-bit targets.
+    let end = HEADER_LEN.checked_add(len).ok_or(RecordError::Corrupt)?;
+    let payload = rec.get(HEADER_LEN..end).ok_or(RecordError::Corrupt)?;
     if rec[12..20] != checksum(payload) {
         return Err(RecordError::Checksum);
     }

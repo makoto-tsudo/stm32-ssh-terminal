@@ -76,20 +76,23 @@ pub fn parse(p: &[u8], nonce: u64) -> Result<Reply, Error> {
     if recv == 0 || xmit == 0 {
         return Err(Error::BadTime);
     }
-    let reply = Reply { stratum, recv_us: ntp_to_unix_us(recv), xmit_us: ntp_to_unix_us(xmit) };
-    if reply.xmit_us < MIN_VALID_UNIX * 1_000_000 {
-        return Err(Error::BadTime);
+    let valid = |t| ntp_to_unix_us(t).filter(|us| *us >= MIN_VALID_UNIX * 1_000_000);
+    // Both server times go into the offset, so both must be plausible.
+    match (valid(recv), valid(xmit)) {
+        (Some(recv_us), Some(xmit_us)) => Ok(Reply { stratum, recv_us, xmit_us }),
+        _ => Err(Error::BadTime),
     }
-    Ok(reply)
 }
 
 /// NTP timestamp -> Unix microseconds. Era 1 (from 2036-02-07) is assumed
 /// for second counts below 2^31, so this works until 2104.
-pub fn ntp_to_unix_us(t: u64) -> i64 {
+/// None for times before 1970 (not representable here).
+pub fn ntp_to_unix_us(t: u64) -> Option<i64> {
     let secs = t >> 32;
     let secs = if secs < 0x8000_0000 { secs + (1 << 32) } else { secs };
     let frac_us = ((t & 0xFFFF_FFFF) * 1_000_000) >> 32;
-    ((secs - NTP_UNIX_OFFSET) * 1_000_000 + frac_us) as i64
+    let unix = secs.checked_sub(NTP_UNIX_OFFSET)?;
+    Some((unix * 1_000_000 + frac_us) as i64)
 }
 
 /// Clock offset (Unix time minus local time) and round-trip delay, from
@@ -192,7 +195,7 @@ pub fn parse_tz(s: &str) -> Result<i16, &'static str> {
     };
     let (h, m) = match rest.split_once(':') {
         Some((h, m)) => (h, m),
-        None if rest.len() == 4 => rest.split_at(2),
+        None if rest.len() == 4 && rest.is_char_boundary(2) => rest.split_at(2),
         None => (rest, "0"),
     };
     let digits = |x: &str| !x.is_empty() && x.len() <= 2 && x.bytes().all(|b| b.is_ascii_digit());

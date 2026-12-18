@@ -73,9 +73,13 @@ enum State {
     Ground,
     Esc,
     Csi,
+    /// OSC, DCS, APC, PM, SOS: a string ended by BEL or ST, discarded.
     Osc,
     OscEsc,
     Charset(u8), // b'(' or b')'
+    /// ESC + intermediate byte(s) (`ESC # 8`, `ESC % G`, `ESC * 0`...):
+    /// skipped up to the final byte.
+    EscInter,
 }
 
 const MAX_PARAMS: usize = 16;
@@ -105,8 +109,13 @@ pub struct Vt {
     params: [u16; MAX_PARAMS],
     nparams: usize,
     private: u8,
+    /// CSI with intermediate bytes (`CSI ... $ r`): not supported, ignored.
+    intermediate: bool,
     utf8_need: u8,
     utf8_cp: u32,
+    /// Smallest code point the current UTF-8 sequence may encode
+    /// (longer encodings are overlong and rejected).
+    utf8_min: u32,
     /// Bytes the terminal must send back to the host (DSR/DA replies).
     pub replies: Vec<u8, 64>,
 }
@@ -143,8 +152,10 @@ impl Vt {
             params: [0; MAX_PARAMS],
             nparams: 0,
             private: 0,
+            intermediate: false,
             utf8_need: 0,
             utf8_cp: 0,
+            utf8_min: 0,
             replies: Vec::new(),
         };
         vt.reset();
@@ -223,6 +234,13 @@ impl Vt {
                 _ => {}
             },
             State::OscEsc => self.state = if b == b'\\' { State::Ground } else { State::Osc },
+            State::EscInter => {
+                if (0x30..=0x7e).contains(&b) {
+                    self.state = State::Ground;
+                } else if b < 0x20 {
+                    self.control(b);
+                }
+            }
             State::Charset(which) => {
                 let line = b == b'0';
                 if which == b'(' {
@@ -246,7 +264,14 @@ impl Vt {
                 self.utf8_cp = (self.utf8_cp << 6) | u32::from(b & 0x3F);
                 self.utf8_need -= 1;
                 if self.utf8_need == 0 {
-                    self.put_unicode(self.utf8_cp);
+                    let cp = self.utf8_cp;
+                    // Overlong forms, C1 controls, surrogates and values
+                    // past U+10FFFF are not characters.
+                    if cp < self.utf8_min.max(0xA0) || (0xD800..=0xDFFF).contains(&cp) || cp > 0x10FFFF {
+                        self.put(b'?');
+                    } else {
+                        self.put_unicode(cp);
+                    }
                 }
                 return;
             }
@@ -265,14 +290,17 @@ impl Vt {
             0xC0..=0xDF => {
                 self.utf8_cp = u32::from(b & 0x1F);
                 self.utf8_need = 1;
+                self.utf8_min = 0x80;
             }
             0xE0..=0xEF => {
                 self.utf8_cp = u32::from(b & 0x0F);
                 self.utf8_need = 2;
+                self.utf8_min = 0x800;
             }
             0xF0..=0xF7 => {
                 self.utf8_cp = u32::from(b & 0x07);
                 self.utf8_need = 3;
+                self.utf8_min = 0x10000;
             }
             _ => self.put(b'?'),
         }
@@ -485,8 +513,10 @@ impl Vt {
                 self.params = [0; MAX_PARAMS];
                 self.nparams = 0;
                 self.private = 0;
+                self.intermediate = false;
             }
-            b']' => self.state = State::Osc,
+            // OSC, DCS, SOS, PM, APC: strings up to ST / BEL, not used.
+            b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Osc,
             b'(' | b')' => self.state = State::Charset(b),
             b'7' => self.save_cursor(),
             b'8' => self.restore_cursor(),
@@ -497,6 +527,9 @@ impl Vt {
             }
             b'M' => self.reverse_index(),
             b'c' => self.reset(),
+            // Other sequences with intermediates (`ESC # 8`, `ESC % G`,
+            // G2/G3 designation `ESC * 0`...): skip their final byte.
+            0x20..=0x2f => self.state = State::EscInter,
             _ => {} // ESC = / ESC > (keypad modes) and others: ignored
         }
     }
@@ -524,11 +557,18 @@ impl Vt {
                 }
             }
             b'?' | b'>' | b'=' | b'<' => self.private = b,
-            0x20..=0x2f => {} // intermediates: ignored
+            0x20..=0x2f => self.intermediate = true,
             0x40..=0x7e => {
                 self.state = State::Ground;
-                self.dispatch_csi(b);
+                // Sequences with intermediates (DECCARA `$ r`, SL ` @`...)
+                // are not supported: ignore rather than misread them.
+                if !self.intermediate {
+                    self.dispatch_csi(b);
+                }
             }
+            // C0 controls inside a sequence are executed; the sequence
+            // goes on (CAN, SUB and ESC are handled in `byte`).
+            0x00..=0x1f => self.control(b),
             _ => self.state = State::Ground,
         }
     }
@@ -542,7 +582,8 @@ impl Vt {
                 }
                 return;
             }
-            _ => {}
+            0 => {}
+            _ => return, // CSI = ..., CSI < ...: not supported
         }
 
         let n = self.param(0, 1);
@@ -639,6 +680,7 @@ impl Vt {
 
     /// ED: 0 = cursor to end, 1 = start to cursor, 2/3 = whole screen.
     fn erase_display(&mut self, mode: usize) {
+        self.wrap_pending = false;
         let (x, y) = (self.cursor_x, self.cursor_y);
         match mode {
             0 => {
@@ -655,6 +697,7 @@ impl Vt {
 
     /// EL: 0 = cursor to end, 1 = start to cursor, 2 = whole line.
     fn erase_line(&mut self, mode: usize) {
+        self.wrap_pending = false;
         let (x, y) = (self.cursor_x, self.cursor_y);
         match mode {
             0 => self.erase(y, x, COLS),
@@ -668,6 +711,7 @@ impl Vt {
         if self.cursor_y < self.top || self.cursor_y > self.bottom {
             return;
         }
+        self.wrap_pending = false;
         let saved_top = self.top;
         self.top = self.cursor_y;
         if insert {
@@ -681,6 +725,7 @@ impl Vt {
 
     /// ICH (`insert`) / DCH: shift the rest of the line right / left by `n`.
     fn shift_chars(&mut self, n: usize, insert: bool) {
+        self.wrap_pending = false;
         let (x, y) = (self.cursor_x, self.cursor_y);
         let n = n.min(COLS - x);
         let blank = self.blank();
@@ -736,7 +781,14 @@ impl Vt {
                         Some(5) => {
                             let c = xterm256_to_16(self.params.get(i + 2).copied().unwrap_or(0));
                             i += 2;
-                            c
+                            match c {
+                                Some(c) => c,
+                                None => {
+                                    // Out-of-range index: ignored, like xterm.
+                                    i += 1;
+                                    continue;
+                                }
+                            }
                         }
                         Some(2) => {
                             let g = |k: usize| self.params.get(i + k).copied().unwrap_or(0);
@@ -777,12 +829,10 @@ impl Vt {
     fn move_rel(&mut self, dx: isize, dy: isize) {
         self.wrap_pending = false;
         let x = (self.cursor_x as isize + dx).clamp(0, COLS as isize - 1);
-        // Vertical moves stop at the scroll region when starting inside it.
-        let (min_y, max_y) = if self.cursor_y >= self.top && self.cursor_y <= self.bottom {
-            (self.top, self.bottom)
-        } else {
-            (0, ROWS - 1)
-        };
+        // Like xterm: moving up stops at the top margin if the cursor is
+        // at or below it, moving down at the bottom margin if at or above.
+        let min_y = if self.cursor_y >= self.top { self.top } else { 0 };
+        let max_y = if self.cursor_y <= self.bottom { self.bottom } else { ROWS - 1 };
         let y = (self.cursor_y as isize + dy).clamp(min_y as isize, max_y as isize);
         self.cursor_x = x as usize;
         self.cursor_y = y as usize;
@@ -882,16 +932,35 @@ fn is_zero_width(cp: u32) -> bool {
         0x3099 | 0x309A | 0xFE00..=0xFE0F | 0xFEFF | 0xE0100..=0xE01EF)
 }
 
+/// East Asian Wide / Fullwidth and emoji presentation characters, as
+/// glibc's wcwidth (Unicode 9+) counts them, so the host and this
+/// terminal agree on where the cursor is.
 fn is_wide(cp: u32) -> bool {
     matches!(cp,
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF |
-        0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 |
-        0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD)
+        0x1100..=0x115F | 0x231A..=0x231B | 0x2329..=0x232A | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 |
+        0x25FD..=0x25FE | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 |
+        0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA |
+        0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C |
+        0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C |
+        0x2B50 | 0x2B55 |
+        0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF |
+        0xA000..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE10..=0xFE19 |
+        0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 |
+        0x16FE0..=0x16FE4 | 0x17000..=0x18CFF | 0x1B000..=0x1B2FF |
+        0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F200..=0x1F2FF |
+        0x1F300..=0x1F320 | 0x1F32D..=0x1F335 | 0x1F337..=0x1F37C | 0x1F37E..=0x1F393 |
+        0x1F3A0..=0x1F3CA | 0x1F3CF..=0x1F3D3 | 0x1F3E0..=0x1F3F0 | 0x1F3F4 | 0x1F3F8..=0x1F43E |
+        0x1F440 | 0x1F442..=0x1F4FC | 0x1F4FF..=0x1F53D | 0x1F54B..=0x1F54E | 0x1F550..=0x1F567 |
+        0x1F57A | 0x1F595..=0x1F596 | 0x1F5A4 | 0x1F5FB..=0x1F64F | 0x1F680..=0x1F6C5 | 0x1F6CC |
+        0x1F6D0..=0x1F6D2 | 0x1F6D5..=0x1F6D7 | 0x1F6DC..=0x1F6DF | 0x1F6EB..=0x1F6EC |
+        0x1F6F4..=0x1F6FC | 0x1F7E0..=0x1F7EB | 0x1F7F0 | 0x1F90C..=0x1F93A | 0x1F93C..=0x1F945 |
+        0x1F947..=0x1F9FF | 0x1FA70..=0x1FAFF | 0x20000..=0x2FFFD | 0x30000..=0x3FFFD)
 }
 
-/// Map an xterm 256-colour index to the 16-colour palette.
-fn xterm256_to_16(n: u16) -> u8 {
-    match n {
+/// Map an xterm 256-colour index to the 16-colour palette
+/// (None for an index past 255).
+fn xterm256_to_16(n: u16) -> Option<u8> {
+    Some(match n {
         0..=15 => n as u8,
         16..=231 => {
             let n = n - 16;
@@ -899,11 +968,12 @@ fn xterm256_to_16(n: u16) -> u8 {
             let lv = |v: u16| if v == 0 { 0 } else { 55 + v * 40 };
             rgb_to_16(lv(r), lv(g), lv(b))
         }
-        _ => {
+        232..=255 => {
             let level = 8 + (n - 232) * 10;
             rgb_to_16(level, level, level)
         }
-    }
+        _ => return None,
+    })
 }
 
 /// Nearest of the 16 ANSI colours (simple threshold quantisation).

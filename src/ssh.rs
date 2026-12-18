@@ -1,21 +1,22 @@
 //! SSH server (sunset) — one task per concurrent session.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
 
 use defmt::{Debug2Format, info, warn};
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::IpEndpoint;
 use embassy_net::tcp::TcpSocket;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::String;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use sunset::{ChanHandle, PubKey, ServEvent};
 use sunset_async::{ProgressHolder, SSHServer};
 
-use crate::ctx::{Ctx, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
+use crate::ctx::{Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
 use crate::shell;
 
 const SSH_PORT: u16 = 22;
@@ -41,8 +42,12 @@ const AUTH_FAIL_DELAY: Duration = Duration::from_secs(1);
 
 pub const EXEC_MAX: usize = 128;
 
+/// Constant-time string comparison. Compares SHA-256 digests, because
+/// comparing the strings directly returns early on different lengths and
+/// so reveals the length of the secret.
 fn ct_str_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
+    let (da, db) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    da.as_slice().ct_eq(db.as_slice()).into()
 }
 
 /// Check a password against flash settings (or the build-time default),
@@ -53,7 +58,12 @@ pub(crate) fn password_matches(ctx: &Ctx, password: &str) -> bool {
     let hash = ctx.config.with(|s| s.password.clone());
     match hash {
         Some(h) => h.verify(password),
-        None => ct_str_eq(password, PASSWORD),
+        None => {
+            // Same PBKDF2 cost as a stored hash, so the response time does
+            // not tell whether a password has been set with `passwd`.
+            core::hint::black_box(crate::config::PwHash::with_salt(password, [0; 16]));
+            ct_str_eq(password, PASSWORD)
+        }
     }
 }
 
@@ -69,6 +79,10 @@ pub(crate) fn user_matches(user: &str) -> bool {
 
 /// Time the client gets to close the connection after the channel closed.
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
+/// Time from TCP accept to successful authentication. Without it, idle
+/// connections could hold every session slot (sunset has no auth timeout,
+/// and TCP keepalive does not end a live but silent peer).
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub enum Request {
     Shell,
@@ -98,9 +112,11 @@ pub async fn ssh_task(ctx: &'static Ctx, slot: usize) -> ! {
         }
         ctx.clear_session(slot);
 
-        // Make sure the peer sees the connection go away.
+        // Make sure the peer sees the connection go away. Bounded: if the
+        // peer is gone (no ARP reply) the RST is never sent and flush()
+        // would wait forever, losing this session slot.
         socket.abort();
-        let _ = socket.flush().await;
+        let _ = with_timeout(FLUSH_TIMEOUT, socket.flush()).await;
     }
 }
 
@@ -118,6 +134,7 @@ async fn session(
     let chan_pipe = Channel::<NoopRawMutex, (ChanHandle, Request), 1>::new();
     // Set on successful authentication. Only `USER` can log in.
     let user = RefCell::new(UserName::new());
+    let authenticated = Cell::new(false);
     let set_user = || {
         let mut u = user.borrow_mut();
         u.clear();
@@ -127,6 +144,8 @@ async fn session(
     // Answers protocol events: host key, auth, channel/pty/shell requests.
     let prog_loop = async {
         let mut sess: Option<ChanHandle> = None;
+        // A session channel was opened (`sess` is emptied once it starts).
+        let mut opened = false;
         let mut failures = 0u32;
         loop {
             let mut ph = ProgressHolder::new();
@@ -169,13 +188,15 @@ async fn session(
                     }
                     ServEvent::Authenticated => {
                         info!("[ssh{}] authenticated as {}", slot, user.borrow().as_str());
+                        authenticated.set(true);
                         ctx.set_session(
                             slot,
                             SessionInfo { user: user.borrow().clone(), remote, since: Instant::now() },
                         );
                     }
                     ServEvent::OpenSession(a) => {
-                        if sess.is_none() {
+                        if !opened {
+                            opened = true;
                             sess = Some(a.accept()?);
                         } else {
                             // One channel per connection is enough for a terminal.
@@ -231,7 +252,7 @@ async fn session(
         let name = user.borrow().clone();
         let mut tty = String::<8>::new();
         let _ = write!(tty, "ssh{}", slot);
-        let who = shell::Who { user: &name, tty: &tty };
+        let who = shell::Who { user: &name, tty: &tty, cols: shell::REMOTE_COLS };
         match req {
             Request::Shell => shell::run_interactive(&mut stdio, ctx, &who).await?,
             Request::Exec(cmd) => shell::run_exec(&mut stdio, ctx, &who, &cmd).await?,
@@ -246,9 +267,19 @@ async fn session(
     let (mut rsock, mut wsock) = socket.split();
     let run = serv.run(&mut rsock, &mut wsock);
 
-    match select(run, select(prog_loop, app)).await {
-        Either::First(r) => r,
-        Either::Second(Either::First(r)) => r,
-        Either::Second(Either::Second(r)) => r,
+    let login_timeout = async {
+        Timer::after(LOGIN_TIMEOUT).await;
+        if !authenticated.get() {
+            warn!("[ssh{}] no login within {} s, disconnecting", slot, LOGIN_TIMEOUT.as_secs());
+            return Ok(());
+        }
+        core::future::pending().await
+    };
+
+    match select3(run, select(prog_loop, app), login_timeout).await {
+        Either3::First(r) => r,
+        Either3::Second(Either::First(r)) => r,
+        Either3::Second(Either::Second(r)) => r,
+        Either3::Third(r) => r,
     }
 }

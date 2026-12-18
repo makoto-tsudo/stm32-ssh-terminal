@@ -8,9 +8,9 @@
 use core::fmt::{self, Write as _};
 
 use embassy_time::{Instant, Timer};
-use embedded_io_async::{Read, Write};
+use embedded_io_async::{ErrorType, Read, Write};
 use heapless::String;
-use term_core::lineedit::{Action, ERASE_CHAR, LineEditor, PromptAction, prompt_feed};
+use term_core::lineedit::{Action, ERASE_CHAR, LineEditor, Prompt, PromptAction, View, ViewOut};
 use zeroize::Zeroize;
 
 use crate::config::{PASSWORD_MAX, SaveError};
@@ -25,28 +25,96 @@ mod auth;
 mod net;
 mod system;
 
-/// Who is running the shell: login name and terminal (`ssh0`, `console`).
+/// Who is running the shell: login name, terminal (`ssh0`, `console`) and
+/// the terminal width the line editor assumes.
 pub struct Who<'a> {
     pub user: &'a str,
     pub tty: &'a str,
+    pub cols: usize,
 }
+
+/// Terminal width assumed for SSH sessions and the serial console (the
+/// pty size is not known). Wider terminals work too: the line editor
+/// breaks long lines itself.
+pub const REMOTE_COLS: usize = 80;
 
 /// Clear the screen and home the cursor.
 const CLEAR_SCREEN: &[u8] = b"\x1b[2J\x1b[H";
+/// Full terminal reset (RIS): modes, charsets, scroll region, screen.
+const RESET_TERMINAL: &[u8] = b"\x1bc";
+/// Undo terminal modes a remote program or device may have left behind
+/// (after `ssh` / `bridge`), keeping the screen and cursor position:
+/// scroll region, origin mode, attributes, autowrap, visible cursor,
+/// normal cursor keys, ASCII character set.
+const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1l\x1b(B\x0f";
 /// Login name length on the LCD login prompt.
 const LOGIN_NAME_MAX: usize = 32;
 /// Delay after a failed local login.
 const LOGIN_FAIL_DELAY_S: u64 = 2;
+/// Input read ahead from the terminal.
+const IN_BUF: usize = 64;
 
 enum Flow {
     Continue,
     Exit,
 }
 
-/// Output helper. In a pty session `\n` is sent as `\r\n`.
+/// The shell's terminal.
+///
+/// Output: in a pty session `\n` is sent as `\r\n`.
+/// Input: buffered, so a command that reads its own input (`passwd`,
+/// `ssh`, `bridge`, prompts) gets what was typed or pasted after the
+/// command line; an LF right after a CR is dropped (CR LF = one Enter).
 pub(crate) struct Term<'a, T> {
     pub(crate) io: &'a mut T,
     crlf: bool,
+    inbuf: [u8; IN_BUF],
+    in_pos: usize,
+    in_len: usize,
+    skip_lf: bool,
+    view: View,
+}
+
+impl<'a, T> Term<'a, T> {
+    pub(crate) fn new(io: &'a mut T, crlf: bool, cols: usize) -> Self {
+        Self { io, crlf, inbuf: [0; IN_BUF], in_pos: 0, in_len: 0, skip_lf: false, view: View::new(cols) }
+    }
+}
+
+impl<T: Read> Term<'_, T> {
+    /// Make sure input is buffered and drop an LF that follows a CR.
+    /// Returns false at EOF.
+    async fn fill(&mut self) -> Result<bool, T::Error> {
+        loop {
+            if self.in_pos == self.in_len {
+                let n = self.io.read(&mut self.inbuf).await?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                self.in_pos = 0;
+                self.in_len = n;
+            }
+            if self.skip_lf {
+                self.skip_lf = false;
+                if self.inbuf[self.in_pos] == b'\n' {
+                    self.in_pos += 1;
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Next input byte, None at EOF.
+    async fn read_byte(&mut self) -> Result<Option<u8>, T::Error> {
+        if !self.fill().await? {
+            return Ok(None);
+        }
+        let b = self.inbuf[self.in_pos];
+        self.in_pos += 1;
+        self.skip_lf = b == b'\r';
+        Ok(Some(b))
+    }
 }
 
 impl<T: Write> Term<'_, T> {
@@ -73,15 +141,39 @@ impl<T: Write> Term<'_, T> {
         self.write_str(&s).await
     }
 
-    async fn prompt(&mut self, user: &str) -> Result<(), T::Error> {
-        self.print(format_args!("{}@{}> ", user, hostname())).await
+    /// After `ssh` / `bridge`: undo modes the other side may have set.
+    /// Only on a terminal (not for `ssh board cmd` output).
+    pub(crate) async fn restore_modes(&mut self) -> Result<(), T::Error> {
+        if self.crlf { self.raw(SANE_TERMINAL).await } else { Ok(()) }
     }
 
-    /// Clear the current line and redraw prompt + `line`.
+    /// Text on the command line, through the line view.
+    async fn put(&mut self, text: &str) -> Result<(), T::Error> {
+        let mut out = ViewOut::new();
+        self.view.put(text, &mut out);
+        self.raw(out.as_bytes()).await
+    }
+
+    async fn prompt(&mut self, user: &str) -> Result<(), T::Error> {
+        let mut p = String::<128>::new();
+        let _ = write!(p, "{}@{}> ", user, hostname());
+        self.view.start();
+        self.put(&p).await
+    }
+
+    /// Clear prompt + line (all rows) and draw them again with `line`.
     async fn redraw(&mut self, user: &str, line: &str) -> Result<(), T::Error> {
-        self.raw(b"\r\x1b[2K").await?;
+        let mut out = ViewOut::new();
+        self.view.rewind(&mut out);
+        self.raw(out.as_bytes()).await?;
         self.prompt(user).await?;
-        self.write_str(line).await
+        self.put(line).await
+    }
+
+    async fn erase(&mut self) -> Result<(), T::Error> {
+        let mut out = ViewOut::new();
+        self.view.erase(&mut out);
+        self.raw(out.as_bytes()).await
     }
 
     /// Report the result of saving the settings.
@@ -114,27 +206,74 @@ impl<T: Write> Term<'_, T> {
     }
 }
 
-/// Read one line (for prompts). Returns `None` on Ctrl-C / Ctrl-D / EOF.
+/// Raw access (data pumps of `ssh` and `bridge`): buffered input first.
+impl<T: ErrorType> ErrorType for Term<'_, T> {
+    type Error = T::Error;
+}
+
+impl<T: Read> Read for Term<'_, T> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, T::Error> {
+        if buf.is_empty() || !self.fill().await? {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.in_len - self.in_pos);
+        buf[..n].copy_from_slice(&self.inbuf[self.in_pos..self.in_pos + n]);
+        self.in_pos += n;
+        Ok(n)
+    }
+}
+
+impl<T: Write> Write for Term<'_, T> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, T::Error> {
+        self.io.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), T::Error> {
+        self.io.flush().await
+    }
+}
+
+/// Read one line (for prompts). Returns `None` on Ctrl-C / Ctrl-D / EOF,
+/// and after "input too long" for more than `N` characters.
 /// With `echo == false` nothing is echoed (passwords).
 pub(crate) async fn read_line<T: Read + Write, const N: usize>(
     t: &mut Term<'_, T>,
     echo: bool,
 ) -> Result<Option<String<N>>, T::Error> {
-    let mut line = String::<N>::new();
-    let mut b = [0u8; 1];
+    let mut p = Prompt::<N>::new();
+    let r = prompt_loop(t, &mut p, echo).await;
+    let ok = matches!(r, Ok(true));
+    if !ok {
+        p.line_mut().as_mut_str().zeroize();
+    }
+    r?;
+    if !ok {
+        return Ok(None);
+    }
+    if p.too_long() {
+        p.line_mut().as_mut_str().zeroize();
+        out!(t, "input too long (max {} characters)\n", N);
+        return Ok(None);
+    }
+    Ok(Some(p.take()))
+}
+
+/// Feed keys to `p` until Enter (true) or cancel / EOF (false).
+async fn prompt_loop<T: Read + Write, const N: usize>(
+    t: &mut Term<'_, T>,
+    p: &mut Prompt<N>,
+    echo: bool,
+) -> Result<bool, T::Error> {
     loop {
-        if t.io.read(&mut b).await? == 0 {
-            return Ok(None);
-        }
-        match prompt_feed(&mut line, b[0]) {
+        let Some(b) = t.read_byte().await? else { return Ok(false) };
+        match p.feed(b) {
             PromptAction::Done => {
                 t.write_str("\n").await?;
-                return Ok(Some(line));
+                return Ok(true);
             }
             PromptAction::Cancel => {
                 t.write_str("^C\n").await?;
-                line.as_mut_str().zeroize();
-                return Ok(None);
+                return Ok(false);
             }
             PromptAction::Erase if echo => t.raw(ERASE_CHAR).await?,
             PromptAction::Echo(c) if echo => t.raw(&[c]).await?,
@@ -146,10 +285,10 @@ pub(crate) async fn read_line<T: Read + Write, const N: usize>(
 /// Login prompt for the local LCD terminal; runs the shell after a
 /// successful login and comes back to the prompt on logout.
 pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Result<(), T::Error> {
+    let mut t = Term::new(io, true, crate::vt::COLS);
     loop {
-        let mut t = Term { io: &mut *io, crlf: true };
-        t.raw(b"\x1b[0m").await?;
-        t.raw(CLEAR_SCREEN).await?;
+        // Whatever the last session left behind (modes, charsets, colours).
+        t.raw(RESET_TERMINAL).await?;
         out!(t, "STM32H753 SSH terminal ({})  {}\n\n{} login: ", env!("CARGO_PKG_VERSION"), tty, hostname());
         let Some(user) = read_line::<T, LOGIN_NAME_MAX>(&mut t, true).await? else { continue };
         out!(t, "Password: ");
@@ -158,8 +297,8 @@ pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Re
         let ok = crate::ssh::user_matches(&user) & crate::ssh::password_matches(ctx, &pw);
         pw.as_mut_str().zeroize();
         if ok {
-            let who = Who { user: &user, tty };
-            run_interactive(&mut *io, ctx, &who).await?;
+            let who = Who { user: &user, tty, cols: crate::vt::COLS };
+            interactive(&mut t, ctx, &who).await?;
         } else {
             out!(t, "\nLogin incorrect\n");
             Timer::after_secs(LOGIN_FAIL_DELAY_S).await;
@@ -169,56 +308,56 @@ pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Re
 
 /// Run a single command (`ssh admin@board status`), no pty.
 pub async fn run_exec<T: Read + Write>(io: &mut T, ctx: &Ctx, who: &Who<'_>, cmd: &str) -> Result<(), T::Error> {
-    let mut t = Term { io, crlf: false };
+    let mut t = Term::new(io, false, who.cols);
     let _ = execute(&mut t, ctx, who, cmd.trim()).await?;
     Ok(())
 }
 
 /// Interactive shell; key handling is described at `LineEditor`.
 pub async fn run_interactive<T: Read + Write>(io: &mut T, ctx: &Ctx, who: &Who<'_>) -> Result<(), T::Error> {
-    let mut t = Term { io, crlf: true };
+    let mut t = Term::new(io, true, who.cols);
+    interactive(&mut t, ctx, who).await
+}
+
+async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<'_>) -> Result<(), T::Error> {
     let user = who.user;
 
     out!(t, "\nSTM32H753 SSH terminal ({})\nType 'help' for commands.\n\n", env!("CARGO_PKG_VERSION"));
     t.prompt(user).await?;
 
     let mut ed = LineEditor::new();
-    let mut rbuf = [0u8; 64];
     loop {
-        let n = t.io.read(&mut rbuf).await?;
-        if n == 0 {
+        let Some(b) = t.read_byte().await? else {
             return Ok(()); // channel EOF
-        }
-        for &b in &rbuf[..n] {
-            match ed.feed(b) {
-                Action::Nothing => {}
-                Action::Echo(c) => t.raw(&[c]).await?,
-                Action::Erase => t.raw(ERASE_CHAR).await?,
-                Action::Bell => t.raw(b"\x07").await?,
-                Action::Redraw => t.redraw(user, ed.line()).await?,
-                Action::Submit => {
-                    t.write_str("\n").await?;
-                    let cmd = ed.take_command();
-                    if !cmd.is_empty()
-                        && let Flow::Exit = execute(&mut t, ctx, who, &cmd).await?
-                    {
-                        return Ok(());
-                    }
-                    t.prompt(user).await?;
-                }
-                Action::Cancel => {
-                    t.write_str("^C\n").await?;
-                    t.prompt(user).await?;
-                }
-                Action::Logout => {
-                    t.write_str("logout\n").await?;
+        };
+        match ed.feed(b) {
+            Action::Nothing => {}
+            Action::Echo(c) => t.put(core::str::from_utf8(&[c]).unwrap_or("?")).await?,
+            Action::Erase => t.erase().await?,
+            Action::Bell => t.raw(b"\x07").await?,
+            Action::Redraw => t.redraw(user, ed.line()).await?,
+            Action::Submit => {
+                t.write_str("\n").await?;
+                let cmd = ed.take_command();
+                if !cmd.is_empty()
+                    && let Flow::Exit = execute(t, ctx, who, &cmd).await?
+                {
                     return Ok(());
                 }
-                Action::ClearScreen => {
-                    t.raw(CLEAR_SCREEN).await?;
-                    t.prompt(user).await?;
-                    t.write_str(ed.line()).await?;
-                }
+                t.prompt(user).await?;
+            }
+            Action::Cancel => {
+                t.write_str("^C\n").await?;
+                t.prompt(user).await?;
+            }
+            Action::Logout => {
+                t.write_str("logout\n").await?;
+                return Ok(());
+            }
+            Action::ClearScreen => {
+                t.raw(CLEAR_SCREEN).await?;
+                t.prompt(user).await?;
+                t.put(ed.line()).await?;
             }
         }
     }

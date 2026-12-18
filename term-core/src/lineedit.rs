@@ -170,31 +170,169 @@ pub enum PromptAction {
     Echo(u8),
     /// Erase one character (only if echo is on).
     Erase,
-    /// Enter: the line is complete.
+    /// Enter: the input is complete (check `Prompt::too_long`).
     Done,
     /// Ctrl-C / Ctrl-D: abandon the prompt.
     Cancel,
 }
 
-/// One key of a prompt (`login:`, `Password:`, `yes/no`), editing `line`.
-pub fn prompt_feed<const N: usize>(line: &mut String<N>, b: u8) -> PromptAction {
-    match b {
-        b'\r' | b'\n' => PromptAction::Done,
-        0x03 | 0x04 => PromptAction::Cancel,
-        0x7f | 0x08 => {
-            if line.pop().is_some() {
-                PromptAction::Erase
-            } else {
+/// One-off prompt input (`login:`, `Password:`, `yes/no`).
+///
+/// Escape sequences (arrow and function keys) are ignored rather than
+/// typed in, and input longer than `N` is remembered so the caller can
+/// refuse it instead of silently using a cut-off password.
+pub struct Prompt<const N: usize> {
+    line: String<N>,
+    esc: EscState,
+    too_long: bool,
+}
+
+impl<const N: usize> Default for Prompt<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Prompt<N> {
+    pub const fn new() -> Self {
+        Self { line: String::new(), esc: EscState::Ground, too_long: false }
+    }
+
+    /// More than `N` characters were typed.
+    pub fn too_long(&self) -> bool {
+        self.too_long
+    }
+
+    /// The input so far (cleared by `take`).
+    pub fn line_mut(&mut self) -> &mut String<N> {
+        &mut self.line
+    }
+
+    pub fn take(&mut self) -> String<N> {
+        core::mem::take(&mut self.line)
+    }
+
+    pub fn feed(&mut self, b: u8) -> PromptAction {
+        match self.esc {
+            EscState::Escape => {
+                self.esc = if b == b'[' || b == b'O' { EscState::Csi } else { EscState::Ground };
+                return PromptAction::Nothing;
+            }
+            EscState::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    self.esc = EscState::Ground;
+                }
+                return PromptAction::Nothing;
+            }
+            EscState::Ground => {}
+        }
+        match b {
+            b'\r' | b'\n' => PromptAction::Done,
+            0x03 | 0x04 => PromptAction::Cancel,
+            0x1b => {
+                self.esc = EscState::Escape;
                 PromptAction::Nothing
             }
+            0x7f | 0x08 => {
+                if self.too_long {
+                    // Characters past the limit were dropped: erasing one
+                    // of them must not take one off the stored text.
+                    PromptAction::Nothing
+                } else if self.line.pop().is_some() {
+                    PromptAction::Erase
+                } else {
+                    PromptAction::Nothing
+                }
+            }
+            c @ 0x20..=0x7e => {
+                if self.line.push(c as char).is_ok() {
+                    PromptAction::Echo(c)
+                } else {
+                    self.too_long = true;
+                    PromptAction::Nothing
+                }
+            }
+            _ => PromptAction::Nothing,
         }
-        c @ 0x20..=0x7e => {
-            if line.push(c as char).is_ok() {
-                PromptAction::Echo(c)
-            } else {
-                PromptAction::Nothing
+    }
+}
+
+/// Cursor bookkeeping for the command line, so that editing works when
+/// prompt + line are wider than the terminal.
+///
+/// The view breaks the line itself (CR LF) every `cols` cells instead of
+/// relying on the terminal's own wrapping, so it stays correct on any
+/// terminal at least `cols` wide. Every method appends the bytes to send
+/// to `out`. Text must be printable ASCII (one cell per byte).
+pub struct View {
+    cols: usize,
+    /// Cells written since the start of the prompt.
+    pos: usize,
+    /// The last cell of a row was just written; the break to the next row
+    /// is sent before the next character (like a terminal's pending wrap).
+    at_edge: bool,
+}
+
+/// Bytes produced by one `View` call (a prompt + full line fits).
+pub type ViewOut = String<512>;
+
+impl View {
+    pub const fn new(cols: usize) -> Self {
+        Self { cols: if cols < 2 { 2 } else { cols }, pos: 0, at_edge: false }
+    }
+
+    /// The cursor is at the start of a new prompt.
+    pub fn start(&mut self) {
+        self.pos = 0;
+        self.at_edge = false;
+    }
+
+    /// Write printable text at the cursor.
+    pub fn put(&mut self, text: &str, out: &mut ViewOut) {
+        for c in text.chars() {
+            if self.at_edge {
+                let _ = out.push_str("\r\n");
+                self.at_edge = false;
+            }
+            let _ = out.push(c);
+            self.pos += 1;
+            if self.pos.is_multiple_of(self.cols) {
+                self.at_edge = true;
             }
         }
-        _ => PromptAction::Nothing,
+    }
+
+    /// Erase the character left of the cursor.
+    pub fn erase(&mut self, out: &mut ViewOut) {
+        if self.pos == 0 {
+            return;
+        }
+        use core::fmt::Write as _;
+        if self.at_edge {
+            // On the last cell of the row (pending wrap): blank it and put
+            // the cursor back on it; CHA also clears the pending wrap.
+            let _ = write!(out, " \x1b[{}G", self.cols);
+            self.at_edge = false;
+        } else if self.pos.is_multiple_of(self.cols) {
+            // At the start of a row: the character is at the end of the
+            // row above.
+            let _ = write!(out, "\x1b[A\x1b[{c}G \x1b[{c}G", c = self.cols);
+        } else {
+            let _ = out.push_str("\x08 \x08");
+        }
+        self.pos -= 1;
+    }
+
+    /// Move to the start of the prompt and clear everything after it, so
+    /// the caller can `put` prompt + line again.
+    pub fn rewind(&mut self, out: &mut ViewOut) {
+        use core::fmt::Write as _;
+        let row = if self.at_edge { (self.pos - 1) / self.cols } else { self.pos / self.cols };
+        let _ = out.push('\r');
+        if row > 0 {
+            let _ = write!(out, "\x1b[{}A", row);
+        }
+        let _ = out.push_str("\x1b[J");
+        self.start();
     }
 }

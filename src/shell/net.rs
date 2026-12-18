@@ -68,15 +68,20 @@ pub(super) async fn cmd_ip<'a, T: Write>(
         }
     };
     let r = ctx.config.set(|s| s.ip = new.clone()).await;
-    t.saved(r).await?;
-    match &new {
-        Some(ip) => out!(t, "switching to static {}\n", ip),
-        None => out!(t, "switching to DHCP\n"),
+    // Apply even if the terminal fails meanwhile (output errors are
+    // returned afterwards), so flash and the running stack agree.
+    let shown = async {
+        t.saved(r).await?;
+        match &new {
+            Some(ip) => out!(t, "switching to static {}\n", ip),
+            None => out!(t, "switching to DHCP\n"),
+        }
+        out!(t, "(SSH connections to the old address will be dropped)\n");
+        t.io.flush().await
     }
-    out!(t, "(SSH connections to the old address will be dropped)\n");
-    let _ = t.io.flush().await;
+    .await;
     ctx.apply_ipv4(new.as_ref()).await;
-    Ok(())
+    shown
 }
 
 pub(super) async fn cmd_hostname<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, name: Option<&str>) -> Result<(), T::Error> {
@@ -97,16 +102,21 @@ pub(super) async fn cmd_hostname<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, name:
             }
         })
         .await;
-    t.saved(r).await?;
     crate::ctx::set_hostname(name);
     if !net_is_static() {
         // The DHCP hostname option is only sent when the client restarts.
-        out!(t, "restarting DHCP to announce the new name\n");
-        out!(t, "(IPv4 is down for a moment; SSH connections may drop if the address changes)\n");
-        let _ = t.io.flush().await;
-        ctx.apply_ipv4(None).await;
+        // Output errors are returned after the restart (see cmd_ip).
+        let shown = async {
+            t.saved(r).await?;
+            out!(t, "restarting DHCP to announce the new name\n");
+            out!(t, "(IPv4 is down for a moment; SSH connections may drop if the address changes)\n");
+            t.io.flush().await
+        }
+        .await;
+        ctx.restart_dhcp().await;
+        return shown;
     }
-    Ok(())
+    t.saved(r).await
 }
 
 pub(super) async fn print_date<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx) -> Result<(), T::Error> {

@@ -93,8 +93,11 @@ pub(super) async fn cmd_bridge<'a, T: Read + Write>(
 
     out!(t, "Connected to {} ({}, {}). Press {} to return.\n", port.name, port.pins, Display(cfg), ESCAPE_NAME);
     let mut stats = Stats::default();
-    let end = uart::bridge(&mut *t.io, &mut guard, &mut stats).await?;
+    let end = uart::bridge(&mut *t, &mut guard, &mut stats).await;
     drop(guard);
+    let end = end?;
+    // The device may have left terminal modes set.
+    t.restore_modes().await?;
 
     out!(
         t,
@@ -140,6 +143,10 @@ pub(super) async fn cmd_lcd<T: Write>(t: &mut Term<'_, T>) -> Result<(), T::Erro
 }
 
 pub(super) async fn cmd_led<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, arg: Option<&str>) -> Result<(), T::Error> {
+    if !matches!(arg, None | Some("on" | "off" | "toggle")) {
+        out!(t, "usage: led [on|off|toggle]\n");
+        return Ok(());
+    }
     let state = ctx.led.lock(|l| {
         let mut l = l.borrow_mut();
         match arg {

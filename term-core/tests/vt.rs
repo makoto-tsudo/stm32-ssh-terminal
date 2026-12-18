@@ -235,3 +235,73 @@ fn cursor_visibility_and_origin_mode() {
     v.feed(b"\x1b[?25h\x1b[5;10r\x1b[?6h\x1b[2;3H");
     assert_eq!((v.cursor_x, v.cursor_y), (2, 5));
 }
+
+#[test]
+fn huge_256_colour_index_is_ignored() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[31m\x1b[38;5;7000mA\x1b[48;5;65535;1mB");
+    assert_eq!(v.cell(0, 0).fg, 1);
+    let b = v.cell(0, 1);
+    assert_eq!((b.fg, b.bg), (9, vt::DEFAULT_BG)); // bold after the bad colour still applies
+}
+
+#[test]
+fn line_insert_at_right_edge_clears_pending_wrap() {
+    for seq in [&b"\x1b[L"[..], b"\x1b[M", b"\x1b[K", b"\x1b[J", b"\x1b[@", b"\x1b[P"] {
+        let mut v = Vt::new();
+        v.feed(&[b'x'; COLS]);
+        v.feed(seq);
+        v.feed(b"Z");
+        assert_eq!(v.cursor_y, 0, "{:?}", seq);
+    }
+}
+
+#[test]
+fn escape_strings_are_swallowed() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b%GA\x1b#8B\x1bP+q544e\x1b\\C\x1b_apc\x1b\\D\x1b^pm\x07E\x1b*0F");
+    assert_eq!(row(&v, 0), "ABCDEF");
+}
+
+#[test]
+fn control_inside_csi_is_executed() {
+    let mut v = Vt::new();
+    v.feed(b"abc\x1b[5\r;10H*");
+    assert_eq!(v.cell(4, 9).ch, b'*' as u16);
+    assert_eq!(row(&v, 0), "abc");
+}
+
+#[test]
+fn csi_with_intermediate_is_ignored() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[3;4H\x1b[1;1;5;5$r\x1b[2 @\x1b[=c");
+    assert_eq!((v.cursor_x, v.cursor_y), (3, 2));
+    assert!(v.replies.is_empty());
+}
+
+#[test]
+fn cursor_up_stops_at_top_margin_from_below() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[5;10r\x1b[20;1H\x1b[20A");
+    assert_eq!(v.cursor_y, 4);
+    v.feed(b"\x1b[1;1H\x1b[20B");
+    assert_eq!(v.cursor_y, 9);
+}
+
+#[test]
+fn emoji_are_wide() {
+    let mut v = Vt::new();
+    v.feed("✅x🚀y".as_bytes());
+    assert_eq!(v.cell(0, 0).width, WIDE_L);
+    assert_eq!(v.cell(0, 2).ch, b'x' as u16);
+    assert_eq!(v.cell(0, 3).width, WIDE_L);
+    assert_eq!(v.cell(0, 5).ch, b'y' as u16);
+}
+
+#[test]
+fn invalid_utf8_shows_replacement() {
+    let mut v = Vt::new();
+    v.feed(b"\xc0\x81a\xc2\x85b\xe0\x80\x80c\xed\xa0\x80d");
+    assert_eq!(row(&v, 0), "?a?b?c?d");
+    let _ = NARROW;
+}

@@ -57,7 +57,10 @@ bind_interrupts!(struct Irqs {
 type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
 
 /// DHCP + DNS + SSH sessions + SSH client + NTP (UDP) + spare.
-const SOCKETS: usize = 8;
+/// Sockets in use at most: DNS 1 + DHCP 1 + SSH server 2 + `ssh` clients
+/// 4 (two SSH sessions, console, LCD) + NTP 1 = 9, plus one spare.
+/// Running out panics inside smoltcp.
+const SOCKETS: usize = 10;
 
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static, Device>) -> ! {
@@ -90,7 +93,7 @@ async fn link_task(stack: Stack<'static>, mut led: Output<'static>) -> ! {
 /// No login: physical USB access already implies SWD (full) access.
 #[embassy_executor::task]
 async fn console_task(ctx: &'static Ctx, mut uart: BufferedUart<'static>) -> ! {
-    let who = shell::Who { user: "console", tty: "console" };
+    let who = shell::Who { user: "console", tty: "console", cols: shell::REMOTE_COLS };
     loop {
         if let Err(e) = shell::run_interactive(&mut uart, ctx, &who).await {
             warn!("console: {:?}", e);

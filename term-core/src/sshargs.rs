@@ -23,7 +23,9 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>, default_user: &'a str)
     let mut user: Option<&str> = None;
     let dest = loop {
         match args.next() {
-            Some("-p") => port = args.next().and_then(|p| p.parse().ok()).ok_or("-p needs a port number")?,
+            Some("-p") => {
+                port = args.next().and_then(|p| p.parse().ok()).filter(|p| *p != 0).ok_or("-p needs a port number (1-65535)")?
+            }
             Some("-l") => user = Some(args.next().ok_or("-l needs a user name")?),
             Some(a) if a.starts_with('-') => return Err("unknown option"),
             Some(a) => break a,
