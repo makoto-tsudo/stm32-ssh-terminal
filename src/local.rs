@@ -302,7 +302,9 @@ pub async fn ch9350_task(mut uart: BufferedUart<'static>) -> ! {
                 Either::First(r) => r,
                 Either::Second(()) => {
                     kbd.repeat();
-                    repeat_at += REPEAT_RATE;
+                    // If drawing held us up, do not catch up with a burst
+                    // of repeats: carry on at the normal rate from now.
+                    repeat_at = (repeat_at + REPEAT_RATE).max(Instant::now() + REPEAT_RATE / 2);
                     continue;
                 }
             }

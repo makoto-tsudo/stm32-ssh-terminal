@@ -1,44 +1,38 @@
-//! Persistent settings in the config flash sector (see memory.x).
+//! Persistent settings and the SSH host key.
 //!
-//! The settings types and record format are in `term_core::settings`; this
-//! file only reads and writes the record.
+//! The settings types and record format are in `term_core::settings`;
+//! src/storage.rs keeps two complete copies (host key + settings) in two
+//! flash sectors and overwrites only the older one on each save, so a
+//! power loss during a save (~1-2 s of sector erase) falls back to the
+//! previous copy.
 //!
-//! Flash can only be erased per sector, so a save re-reads the host key
-//! record, erases the sector and writes both records back (src/hostkey.rs
-//! does the same in the other direction). An interrupted save (power loss
-//! during the ~1-2 s erase) loses both; the board then boots with a new
-//! host key.
-//!
-//! Damaged settings (bad checksum, undecodable, unreadable flash) do not
-//! fall back to factory settings as such: those would re-enable password
-//! login with the build-time password on a board whose owner had turned
-//! it off. Instead the board runs with defaults *with SSH password login
-//! off*, writes nothing, and says so (`auth`, boot log). The console and
-//! public keys added again then get it back in shape.
+//! If neither copy is complete (flash damage) and the sectors are not
+//! simply erased, the board does not fall back to factory settings as
+//! such: those would re-enable password login with the build-time
+//! password on a board whose owner had turned it off. Instead it runs with
+//! defaults *with SSH password login off*, writes nothing until the next
+//! change, and says so (`auth`, boot log). The console and public keys
+//! added again then get it back in shape.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use defmt::{info, warn};
 use embassy_stm32::flash::{Blocking, Flash};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 pub use term_core::settings::{
     AuthKey, COMMENT_MAX, HOST_MAX, KnownHost, MAX_AUTH_KEYS, PASSWORD_MAX, PASSWORD_MIN, PwHash, Settings,
 };
-use term_core::settings::{HOSTKEY_RECORD_LEN, RECORD_MAX, RecordError, SECTOR_SIZE, decode_record, encode_record};
+use term_core::settings::{HOSTKEY_RECORD_LEN, decode_record, encode_record};
 
-use crate::hostkey::{CONFIG_OFFSET, read_config};
-
-const SETTINGS_OFFSET: u32 = CONFIG_OFFSET + term_core::settings::SETTINGS_OFFSET;
-
-/// Factory settings with a fresh client key.
-fn new_default() -> Settings {
-    Settings::new_default(crate::rng::bytes())
-}
+use crate::hostkey::{self, HostKey};
+use crate::storage::{self, Boot, Image, Writer};
 
 /// Hash a new password with a random salt (~0.1 s).
 pub fn hash_password(password: &str) -> PwHash {
@@ -50,32 +44,13 @@ pub fn client_key(s: &Settings) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&s.client_seed)
 }
 
-// Only ever a short-lived local value: the size difference does not matter.
-#[allow(clippy::large_enum_variant)]
-enum Loaded {
-    Ok(Settings),
-    /// Never written (erased flash): first boot.
-    Missing,
-    /// Present but unusable.
-    Damaged,
-}
-
-fn read_settings() -> Loaded {
-    let mut rec = [0u8; RECORD_MAX];
-    if read_config(SETTINGS_OFFSET, &mut rec).is_err() {
-        warn!("settings record unreadable (flash ECC error)");
-        return Loaded::Damaged;
-    }
-    let result = decode_record(&rec);
-    rec.zeroize();
-    match result {
-        Ok(s) => Loaded::Ok(s),
-        Err(RecordError::Missing) => Loaded::Missing,
-        Err(e) => {
-            warn!("settings record unusable: {:?}", defmt::Debug2Format(&e));
-            Loaded::Damaged
-        }
-    }
+/// Client key seed for the damaged case: derived from the host key, so
+/// it stays the same across reboots as long as the host key does.
+fn derived_client_seed(host_seed: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"stm32-ssh-terminal client key");
+    h.update(host_seed);
+    h.finalize().into()
 }
 
 #[derive(Debug, defmt::Format)]
@@ -84,84 +59,86 @@ pub enum SaveError {
     Flash,
 }
 
-fn write_settings(flash: &mut Flash<'_, Blocking>, s: &Settings) -> Result<(), SaveError> {
-    let mut rec = [0xFFu8; RECORD_MAX];
-    let Some(total) = encode_record(s, &mut rec) else {
-        rec.zeroize();
-        return Err(SaveError::TooLarge);
-    };
-
-    // Keep the host key record across the sector erase.
-    let mut hostkey = [0u8; HOSTKEY_RECORD_LEN];
-    // An unreadable host key record is not kept: a new key is made at the
-    // next boot, as for any invalid record.
-    let _ = read_config(CONFIG_OFFSET, &mut hostkey);
-    let r = (|| {
-        flash.blocking_erase(CONFIG_OFFSET, CONFIG_OFFSET + SECTOR_SIZE)?;
-        if hostkey.iter().any(|&b| b != 0xFF) {
-            flash.blocking_write(CONFIG_OFFSET, &hostkey)?;
-        }
-        flash.blocking_write(SETTINGS_OFFSET, &rec[..total])
-    })();
-    hostkey.zeroize();
-    rec.zeroize();
-    r.map_err(|e| {
-        warn!("settings write failed: {:?}", e);
-        SaveError::Flash
-    })
+struct Persist {
+    writer: Writer,
+    /// Host key record in use (written into every new copy).
+    hostkey: [u8; HOSTKEY_RECORD_LEN],
 }
 
-// ------------------------------------------------------------------- store
+impl Persist {
+    fn save(&mut self, s: &Settings) -> Result<(), SaveError> {
+        let mut img = Image::blank();
+        img.hostkey = self.hostkey;
+        let len = encode_record(s, &mut img.settings).ok_or(SaveError::TooLarge)?;
+        self.writer.save(&img, len).map_err(|_| SaveError::Flash)
+    }
+}
 
 pub struct Store {
     settings: CriticalSectionMutex<RefCell<Settings>>,
-    /// Settings in flash were damaged; running on safe defaults (see the
+    /// No complete copy was found; running on safe defaults (see the
     /// module documentation) until the next successful save.
-    damaged: core::sync::atomic::AtomicBool,
-    flash: Mutex<CriticalSectionRawMutex, Flash<'static, Blocking>>,
+    damaged: AtomicBool,
+    persist: Mutex<CriticalSectionRawMutex, Persist>,
 }
 
 impl Store {
-    /// Load settings (creating defaults on first boot). Call after the host key
-    /// has been loaded, so a first-boot save keeps it. `lost`: the host key
-    /// code had to discard an unreadable settings record.
-    pub fn load(mut flash: Flash<'static, Blocking>, lost: bool) -> Self {
+    /// Load the host key and settings at boot (creating both on a new
+    /// board).
+    pub fn open(flash: Flash<'static, Blocking>) -> (Self, HostKey) {
+        let (boot, writer) = storage::scan(flash);
         let mut damaged = false;
-        let loaded = match read_settings() {
-            Loaded::Missing if lost => Loaded::Damaged,
-            l => l,
-        };
-        let settings = match loaded {
-            Loaded::Ok(s) => {
-                info!("settings loaded ({} authorized keys, {} known hosts)", s.auth_keys.len(), s.known_hosts.len());
-                s
+        let mut save_now = false;
+        let (mut seed, mut settings) = match boot {
+            Boot::New => {
+                info!("no configuration in flash: new host key and default settings");
+                save_now = true;
+                (crate::rng::bytes(), Settings::new_default(crate::rng::bytes()))
             }
-            Loaded::Damaged => {
-                warn!("settings damaged: running on defaults with SSH password login OFF (nothing written)");
-                damaged = true;
-                let mut s = new_default();
-                s.password_auth = false;
-                s
-            }
-            Loaded::Missing => {
-                info!("no settings in flash, creating defaults");
-                let s = new_default();
-                if let Err(e) = write_settings(&mut flash, &s) {
-                    warn!("could not save default settings: {:?}", e);
+            Boot::Found(img) => match (hostkey::parse(&img.hostkey), decode_record(&img.settings)) {
+                (Some(seed), Ok(s)) => {
+                    info!("settings loaded ({} authorized keys, {} known hosts)", s.auth_keys.len(), s.known_hosts.len());
+                    (seed, s)
                 }
-                s
+                // A complete copy this firmware cannot read (other version).
+                (seed, r) => {
+                    warn!("stored configuration not understood: {:?}", defmt::Debug2Format(&r.err()));
+                    damaged = true;
+                    (seed.unwrap_or_else(crate::rng::bytes), Settings::new_default([0; 32]))
+                }
+            },
+            Boot::Damaged(records) => {
+                damaged = true;
+                let seed = records.iter().find_map(hostkey::parse);
+                if seed.is_none() {
+                    warn!("no readable host key: using a temporary one until the next save");
+                }
+                (seed.unwrap_or_else(crate::rng::bytes), Settings::new_default([0; 32]))
             }
         };
-        Self {
-            settings: CriticalSectionMutex::new(RefCell::new(settings)),
-            damaged: core::sync::atomic::AtomicBool::new(damaged),
-            flash: Mutex::new(flash),
+        if damaged {
+            warn!("configuration damaged: running on defaults with SSH password login OFF (nothing written)");
+            settings.password_auth = false;
+            settings.client_seed = derived_client_seed(&seed);
         }
+
+        let mut persist = Persist { writer, hostkey: hostkey::record(&seed) };
+        if save_now && let Err(e) = persist.save(&settings) {
+            warn!("could not save the new configuration: {:?}", e);
+        }
+        let key = HostKey::from_seed(&seed);
+        seed.zeroize();
+        let store = Self {
+            settings: CriticalSectionMutex::new(RefCell::new(settings)),
+            damaged: AtomicBool::new(damaged),
+            persist: Mutex::new(persist),
+        };
+        (store, key)
     }
 
-    /// Running on safe defaults because the stored settings were damaged.
+    /// Running on safe defaults because the stored configuration was damaged.
     pub fn damaged(&self) -> bool {
-        self.damaged.load(core::sync::atomic::Ordering::Relaxed)
+        self.damaged.load(Ordering::Relaxed)
     }
 
     /// Read access to the current settings.
@@ -178,13 +155,13 @@ impl Store {
     pub async fn update<R, E>(&self, f: impl FnOnce(&mut Settings) -> Result<R, E>) -> Result<Result<R, E>, SaveError> {
         // Held across the write, so no other update can slip in between
         // the copy below and the commit.
-        let mut flash = self.flash.lock().await;
+        let mut persist = self.persist.lock().await;
         let mut new = self.with(Settings::clone);
         let result = f(&mut new);
         if result.is_ok() {
-            write_settings(&mut flash, &new)?;
+            persist.save(&new)?;
             self.settings.lock(|s| *s.borrow_mut() = new);
-            self.damaged.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.damaged.store(false, Ordering::Relaxed);
         }
         Ok(result)
     }

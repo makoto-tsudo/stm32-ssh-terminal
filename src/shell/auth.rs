@@ -83,6 +83,9 @@ pub(super) async fn cmd_auth<'a, T: Write>(
                 .await;
             let done = if on { "password login enabled." } else { "password login disabled." };
             t.report("auth", done, r).await?;
+            if on && ctx.config.with(|s| s.password.is_none()) {
+                out!(t, "note: no password set with 'passwd': the build-time default is in use\n");
+            }
         }
         _ => out!(t, "usage: auth [password on|off]\n"),
     }

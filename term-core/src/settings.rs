@@ -376,17 +376,6 @@ pub fn encode_record(s: &Settings, rec: &mut [u8; RECORD_MAX]) -> Option<usize> 
     Some((HEADER_LEN + len).div_ceil(FLASH_WORD) * FLASH_WORD)
 }
 
-/// Bytes of a record read back from flash that must be programmed again
-/// after an erase: up to the last non-erased (non-0xFF) byte, rounded up to
-/// whole flash words. 0 if the area is blank. Trailing erased words are
-/// left out because a flash word must not be programmed twice.
-pub fn programmed_len(area: &[u8]) -> usize {
-    match area.iter().rposition(|&b| b != 0xFF) {
-        Some(last) => ((last + 1).div_ceil(FLASH_WORD) * FLASH_WORD).min(area.len()),
-        None => 0,
-    }
-}
-
 /// Parse a settings record as read from flash.
 pub fn decode_record(rec: &[u8]) -> Result<Settings, RecordError> {
     if rec.len() < HEADER_LEN || rec[0..4] != MAGIC || rec[4..8] != VERSION.to_le_bytes() {

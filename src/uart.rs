@@ -102,6 +102,12 @@ impl Port {
             // Let the previous session's output leave at its own speed.
             let _ = with_timeout(DRAIN_BEFORE_RECONFIG, uart.flush()).await;
             let r = uart.set_config(&usart_config(config));
+            if r.is_err() {
+                // embassy leaves the USART disabled (and its interrupt off)
+                // when reconfiguring fails; put the old settings back so the
+                // port keeps working.
+                let _ = uart.set_config(&usart_config(self.config()));
+            }
             // embassy-stm32 0.6: reconfiguring clears the TX interrupt
             // enables and only RX ones are turned back on. Anything still
             // queued would never be sent and `flush` would never finish

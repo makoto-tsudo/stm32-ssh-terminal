@@ -117,23 +117,6 @@ fn lookups() {
 }
 
 #[test]
-fn programmed_length() {
-    assert_eq!(programmed_len(&[0xFF; 64]), 0);
-    let mut a = [0xFF; 128];
-    a[0] = 0;
-    assert_eq!(programmed_len(&a), 32);
-    a[32] = 1;
-    assert_eq!(programmed_len(&a), 64);
-    a[127] = 0;
-    assert_eq!(programmed_len(&a), 128);
-    // A real record keeps everything that encode_record wrote.
-    let mut rec = [0u8; RECORD_MAX];
-    let n = encode_record(&sample(), &mut rec).unwrap();
-    assert!(programmed_len(&rec) <= n);
-    assert_eq!(decode_record(&rec[..programmed_len(&rec)].iter().copied().chain(core::iter::repeat(0xFF)).take(RECORD_MAX).collect::<std::vec::Vec<u8>>()), Ok(sample()));
-}
-
-#[test]
 fn huge_length_field_is_corrupt() {
     let mut rec = [0u8; RECORD_MAX];
     encode_record(&sample(), &mut rec).unwrap();

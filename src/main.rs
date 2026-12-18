@@ -22,6 +22,7 @@ mod hostkey;
 mod rng;
 mod shell;
 mod ssh;
+mod storage;
 mod uart;
 
 use term_core::{ch9350, codec, jfont, keyboard, netcfg, sntp, vt};
@@ -158,11 +159,9 @@ async fn main(spawner: Spawner) -> ! {
     rng::init(Rng::new(p.RNG, Irqs));
     let seed = u64::from_le_bytes(rng::bytes());
 
-    // SSH host key and settings (persistent in the last flash sector).
-    let mut flash = Flash::new_blocking(p.FLASH);
-    let hostkey = hostkey::load_or_create(&mut flash);
+    // SSH host key and settings (two copies in the last two flash sectors).
+    let (settings, hostkey) = config::Store::open(Flash::new_blocking(p.FLASH));
     info!("SSH host key: ssh-ed25519 {}", hostkey.fingerprint.as_str());
-    let settings = config::Store::load(flash, hostkey.settings_lost);
     let (pw_in_flash, pw_auth, kbd_jis) = settings.with(|s| (s.password.is_some(), s.password_auth, s.kbd_jis));
     ctx::set_hostname(&settings.with(|s| s.hostname.clone()));
     info!("hostname: {}", ctx::hostname().as_str());

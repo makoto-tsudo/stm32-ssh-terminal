@@ -16,4 +16,5 @@ pub mod serial;
 pub mod settings;
 pub mod sntp;
 pub mod sshargs;
+pub mod store;
 pub mod vt;
