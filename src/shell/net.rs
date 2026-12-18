@@ -68,6 +68,10 @@ pub(super) async fn cmd_ip<'a, T: Write>(
         }
     };
     let r = ctx.config.set(|s| s.ip = new.clone()).await;
+    if r.is_err() {
+        // Not saved, so not applied either: settings and stack agree.
+        return t.saved(r).await;
+    }
     // Apply even if the terminal fails meanwhile (output errors are
     // returned afterwards), so flash and the running stack agree.
     let shown = async {
@@ -102,6 +106,10 @@ pub(super) async fn cmd_hostname<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, name:
             }
         })
         .await;
+    if r.is_err() {
+        // Not saved, so not applied either.
+        return t.saved(r).await;
+    }
     crate::ctx::set_hostname(name);
     if !net_is_static() {
         // The DHCP hostname option is only sent when the client restarts.

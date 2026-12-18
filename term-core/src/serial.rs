@@ -12,7 +12,7 @@ pub const BAUD_MIN: u32 = 300;
 pub const BAUD_MAX: u32 = 10_000_000;
 
 /// Split input at the escape key: the bytes before it, and whether it was
-/// present (anything after it is dropped).
+/// present (the bytes after it are left to the caller).
 pub fn split_escape(data: &[u8]) -> (&[u8], bool) {
     match data.iter().position(|&b| b == ESCAPE) {
         Some(pos) => (&data[..pos], true),

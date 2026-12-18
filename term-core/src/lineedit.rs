@@ -309,9 +309,10 @@ impl View {
         }
         use core::fmt::Write as _;
         if self.at_edge {
-            // On the last cell of the row (pending wrap): blank it and put
-            // the cursor back on it; CHA also clears the pending wrap.
-            let _ = write!(out, " \x1b[{}G", self.cols);
+            // On the last cell of the row with a pending wrap. CHA first:
+            // it clears the pending wrap, so the space lands on that cell
+            // instead of wrapping to the next row; CHA again moves back.
+            let _ = write!(out, "\x1b[{c}G \x1b[{c}G", c = self.cols);
             self.at_edge = false;
         } else if self.pos.is_multiple_of(self.cols) {
             // At the start of a row: the character is at the end of the
@@ -335,4 +336,36 @@ impl View {
         let _ = out.push_str("\x1b[J");
         self.start();
     }
+}
+
+/// Find a cursor position report (`ESC [ row ; col R`) in terminal input.
+/// Returns its byte range and the column.
+pub fn find_cpr(buf: &[u8]) -> Option<(core::ops::Range<usize>, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == 0x1b
+            && buf[i + 1] == b'['
+            && let Some((len, col)) = parse_cpr(&buf[i + 2..])
+        {
+            return Some((i..i + 2 + len, col));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `row ; col R` after the CSI: (length, col).
+fn parse_cpr(b: &[u8]) -> Option<(usize, usize)> {
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let n1 = digits(b);
+    if n1 == 0 || n1 > 5 || b.get(n1) != Some(&b';') {
+        return None;
+    }
+    let rest = &b[n1 + 1..];
+    let n2 = digits(rest);
+    if n2 == 0 || n2 > 5 || rest.get(n2) != Some(&b'R') {
+        return None;
+    }
+    let col = core::str::from_utf8(&rest[..n2]).ok()?.parse().ok()?;
+    Some((n1 + 1 + n2 + 1, col))
 }

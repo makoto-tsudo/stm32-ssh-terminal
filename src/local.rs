@@ -53,6 +53,16 @@ const REPEAT_RATE: Duration = Duration::from_millis(33);
 /// Bytes typed on the local keyboard (and terminal replies), read by the shell.
 static INPUT: Pipe<CriticalSectionRawMutex, 256> = Pipe::new();
 
+/// Queue keyboard bytes / terminal replies for the shell, all or nothing:
+/// `Pipe::try_write` stops at the end of its ring buffer, which would cut
+/// an escape sequence in two. (Producers run on one executor, so nothing
+/// can write between the check and the write.)
+fn push_input(bytes: &[u8]) {
+    if INPUT.free_capacity() >= bytes.len() {
+        let _ = INPUT.try_write_all(bytes);
+    }
+}
+
 static LCD_OK: AtomicBool = AtomicBool::new(false);
 static KBD_REPORTS: AtomicU32 = AtomicU32::new(0);
 static KBD_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -74,7 +84,7 @@ pub fn lcd_ok() -> bool {
 pub struct KbdStats {
     /// HID reports received.
     pub reports: u32,
-    /// Frames with a bad checksum plus UART line errors.
+    /// CH9350L frames with a bad checksum.
     pub errors: u32,
     /// Frame headers from the CH9350L followed by an unknown command or a
     /// bad length (line noise, or a frame type the parser does not know).
@@ -199,7 +209,7 @@ impl Write for LocalTty {
         self.vt.feed(buf);
         APP_CURSOR.store(self.vt.app_cursor, Ordering::Relaxed);
         if !self.vt.replies.is_empty() {
-            let _ = INPUT.try_write(&self.vt.replies);
+            push_input(&self.vt.replies);
             self.vt.replies.clear();
         }
         self.render();
@@ -253,17 +263,21 @@ impl KeyboardInput {
         Self { state: KeyboardState::new() }
     }
 
-    pub fn report(&mut self, r: &[u8; 8]) {
+    /// Returns true if a different key (or none) is now the one to
+    /// auto-repeat, i.e. the repeat delay starts over.
+    pub fn report(&mut self, r: &[u8; 8]) -> bool {
         KBD_REPORTS.fetch_add(1, Ordering::Relaxed);
+        let before = self.state.repeat_key();
         let mut out = Out::new();
         self.state.report(r, layout(), app_cursor(), &mut out);
-        let _ = INPUT.try_write(&out);
+        push_input(&out);
+        self.state.repeat_key() != before
     }
 
     pub fn repeat(&mut self) {
         let mut out = Out::new();
         self.state.repeat(layout(), app_cursor(), &mut out);
-        let _ = INPUT.try_write(&out);
+        push_input(&out);
     }
 
     pub fn is_repeating(&self) -> bool {
@@ -279,7 +293,6 @@ pub async fn ch9350_task(mut uart: BufferedUart<'static>) -> ! {
     let mut kbd = KeyboardInput::new();
     let mut buf = [0u8; 64];
     let mut repeat_at = Instant::now();
-    let mut uart_errors = 0u32;
 
     loop {
         // While a key is held, also wake up for auto-repeat.
@@ -296,21 +309,19 @@ pub async fn ch9350_task(mut uart: BufferedUart<'static>) -> ! {
         } else {
             read.await
         };
-        match r {
-            Ok(n) => {
-                for &b in &buf[..n] {
-                    if let Some(report) = parser.push(b) {
-                        kbd.report(&report);
-                        repeat_at = Instant::now() + REPEAT_DELAY;
-                    }
+        // (The buffered driver never returns line errors; it only logs them.)
+        if let Ok(n) = r {
+            for &b in &buf[..n] {
+                // Only a newly held key restarts the delay: other reports
+                // (modifiers, a second key, idle repeats) must not.
+                if let Some(report) = parser.push(b)
+                    && kbd.report(&report)
+                {
+                    repeat_at = Instant::now() + REPEAT_DELAY;
                 }
             }
-            Err(e) => {
-                uart_errors += 1;
-                warn!("CH9350 uart: {:?}", e);
-            }
         }
-        KBD_ERRORS.store(parser.stats.checksum_errors + uart_errors, Ordering::Relaxed);
+        KBD_ERRORS.store(parser.stats.checksum_errors, Ordering::Relaxed);
         KBD_RESYNCS.store(parser.stats.resyncs, Ordering::Relaxed);
     }
 }

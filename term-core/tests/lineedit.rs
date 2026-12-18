@@ -1,5 +1,6 @@
 use heapless::String;
-use term_core::lineedit::{Action, LineEditor, Prompt, PromptAction, View, ViewOut};
+use term_core::lineedit::{Action, LineEditor, Prompt, PromptAction, View, ViewOut, find_cpr};
+use term_core::vt::Vt;
 
 fn feed(ed: &mut LineEditor, s: &[u8]) -> Vec<Action> {
     s.iter().map(|&b| ed.feed(b)).collect()
@@ -147,7 +148,7 @@ fn view_erase_across_rows() {
     assert_eq!(put(&mut v, "CD").as_str(), "CD");
     out.clear();
     v.erase(&mut out); // pending wrap on the last cell
-    assert_eq!(out.as_str(), " \x1b[4G");
+    assert_eq!(out.as_str(), "\x1b[4G \x1b[4G");
     assert_eq!(put(&mut v, "D").as_str(), "D");
 }
 
@@ -162,4 +163,47 @@ fn view_rewind_goes_to_prompt_start() {
     out.clear();
     v.rewind(&mut out); // pending wrap: still on row 0
     assert_eq!(out.as_str(), "\r\x1b[J");
+}
+
+/// Drive a real terminal emulator with the view's output and check that
+/// the screen matches what the view believes.
+#[test]
+fn view_on_emulated_terminal() {
+    let cols = term_core::vt::COLS;
+    let mut vt = Vt::new();
+    let mut v = View::new(cols);
+    let mut out = ViewOut::new();
+    let line = "x".repeat(cols - 1) + "y"; // exactly one row: pending wrap
+    v.put(&line, &mut out);
+    vt.feed(out.as_bytes());
+    out.clear();
+    v.erase(&mut out); // remove 'y' on the last cell
+    v.put("Z", &mut out);
+    vt.feed(out.as_bytes());
+    assert_eq!(vt.cell(0, cols - 1).ch, b'Z' as u16);
+    assert_eq!(vt.cell(1, 0).ch, b' ' as u16);
+    // One more character goes to the next row.
+    out.clear();
+    v.put("W", &mut out);
+    vt.feed(out.as_bytes());
+    assert_eq!(vt.cell(1, 0).ch, b'W' as u16);
+    // Erase back across the row boundary and rewind to the start.
+    out.clear();
+    v.erase(&mut out);
+    v.erase(&mut out);
+    vt.feed(out.as_bytes());
+    assert_eq!(vt.cell(0, cols - 1).ch, b' ' as u16);
+    assert_eq!((vt.cursor_x, vt.cursor_y), (cols - 1, 0));
+    out.clear();
+    v.rewind(&mut out);
+    vt.feed(out.as_bytes());
+    assert_eq!((vt.cursor_x, vt.cursor_y), (0, 0));
+}
+
+#[test]
+fn cursor_position_report_is_found() {
+    let (r, col) = find_cpr(b"ab\x1b[24;132Rcd").unwrap();
+    assert_eq!((r, col), (2..11, 132));
+    assert_eq!(find_cpr(b"\x1b[A\x1b[5;R"), None);
+    assert_eq!(find_cpr(b"\x1b[1;80"), None); // incomplete
 }

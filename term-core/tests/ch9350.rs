@@ -44,3 +44,14 @@ fn mouse_frame_ignored() {
     let d = [0x57, 0xAB, 0x88, 0x08, 0x21, 0x00, 0x05, 0x00, 0x00, 0x00, 0x05];
     assert!(feed(&mut p, &d).is_empty());
 }
+
+#[test]
+fn absurd_descriptor_length_resyncs() {
+    let mut p = Parser::new();
+    // 0x81 with length 0xFFFF (noise), then a key frame right after.
+    let mut d = vec![0x57, 0xAB, 0x81, 0x00, 0xFF, 0xFF];
+    d.extend([0x57, 0xAB, 0x01, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0]);
+    let r = feed(&mut p, &d);
+    assert_eq!(r, [[0x00, 0x00, 0x04, 0, 0, 0, 0, 0]]);
+    assert_eq!(p.stats.resyncs, 1);
+}

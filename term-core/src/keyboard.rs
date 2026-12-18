@@ -73,6 +73,11 @@ impl KeyboardState {
         self.prev = keys;
     }
 
+    /// The key that auto-repeats while held, if any.
+    pub fn repeat_key(&self) -> Option<u8> {
+        self.repeat
+    }
+
     pub fn is_repeating(&self) -> bool {
         self.repeat.is_some()
     }

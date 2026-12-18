@@ -79,10 +79,12 @@ pub(crate) fn user_matches(user: &str) -> bool {
 
 /// Time the client gets to close the connection after the channel closed.
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
-/// Time from TCP accept to successful authentication. Without it, idle
-/// connections could hold every session slot (sunset has no auth timeout,
-/// and TCP keepalive does not end a live but silent peer).
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time from TCP accept until a shell or command has started. Without it,
+/// idle connections (before login, or logged in without a session, e.g.
+/// `ssh -N`) could hold every session slot: sunset has no auth timeout,
+/// and TCP keepalive does not end a live but silent peer. 120 s like
+/// OpenSSH's LoginGraceTime, leaving time for a first host-key prompt.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum Request {
     Shell,
@@ -134,7 +136,8 @@ async fn session(
     let chan_pipe = Channel::<NoopRawMutex, (ChanHandle, Request), 1>::new();
     // Set on successful authentication. Only `USER` can log in.
     let user = RefCell::new(UserName::new());
-    let authenticated = Cell::new(false);
+    // A shell or exec request was accepted (ends the login timeout).
+    let started = Cell::new(false);
     let set_user = || {
         let mut u = user.borrow_mut();
         u.clear();
@@ -188,7 +191,6 @@ async fn session(
                     }
                     ServEvent::Authenticated => {
                         info!("[ssh{}] authenticated as {}", slot, user.borrow().as_str());
-                        authenticated.set(true);
                         ctx.set_session(
                             slot,
                             SessionInfo { user: user.borrow().clone(), remote, since: Instant::now() },
@@ -208,6 +210,7 @@ async fn session(
                     ServEvent::SessionShell(a) => match sess.take() {
                         Some(ch) => {
                             a.succeed()?;
+                            started.set(true);
                             let _ = chan_pipe.try_send((ch, Request::Shell));
                         }
                         None => a.fail()?,
@@ -218,6 +221,7 @@ async fn session(
                         match (fits, sess.take()) {
                             (true, Some(ch)) => {
                                 a.succeed()?;
+                                started.set(true);
                                 let _ = chan_pipe.try_send((ch, Request::Exec(cmd)));
                             }
                             (_, ch) => {
@@ -269,8 +273,8 @@ async fn session(
 
     let login_timeout = async {
         Timer::after(LOGIN_TIMEOUT).await;
-        if !authenticated.get() {
-            warn!("[ssh{}] no login within {} s, disconnecting", slot, LOGIN_TIMEOUT.as_secs());
+        if !started.get() {
+            warn!("[ssh{}] no session started within {} s, disconnecting", slot, LOGIN_TIMEOUT.as_secs());
             return Ok(());
         }
         core::future::pending().await

@@ -99,16 +99,13 @@ pub(super) async fn cmd_bridge<'a, T: Read + Write>(
     // The device may have left terminal modes set.
     t.restore_modes().await?;
 
-    out!(
-        t,
-        "\n[{} closed: {} bytes received, {} bytes sent, {} line errors]\n",
-        port.name,
-        stats.from_uart,
-        stats.to_uart,
-        stats.uart_errors
-    );
+    out!(t, "\n[{} closed: {} bytes received, {} bytes sent]\n", port.name, stats.from_uart, stats.to_uart);
     Ok(match end {
-        End::Escape => Flow::Continue,
+        End::Escape { unused } => {
+            // Keys typed after Ctrl-] go to the shell.
+            t.unread(unused);
+            Flow::Continue
+        }
         End::Eof => Flow::Exit,
     })
 }
@@ -124,8 +121,11 @@ pub(super) async fn cmd_kbd<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, arg: Optio
         None => None,
     };
     if let Some(l) = new {
-        local::set_layout(l);
         let r = ctx.config.set(|s| s.kbd_jis = l == Layout::Jis).await;
+        // Applied only once saved, like every other setting.
+        if r.is_ok() {
+            local::set_layout(l);
+        }
         t.saved(r).await?;
     }
     let s = local::kbd_stats();

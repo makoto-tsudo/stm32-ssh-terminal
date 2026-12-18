@@ -8,7 +8,7 @@ use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_time::{Duration, with_timeout};
-use embedded_io_async::{Read, Write};
+use embedded_io_async::{ErrorType, Read, Write};
 use heapless::String;
 
 pub use term_core::serial::{ESCAPE_NAME, LineConfig};
@@ -90,29 +90,69 @@ impl Port {
     }
 }
 
+/// Largest write handed to a `BufferedUart` at once. Every UART that is
+/// written through `Paced` must have a TX buffer at least this large.
+const TX_CHUNK: usize = 512;
+
+/// `BufferedUart` with a workaround for embassy-stm32 0.6: its `write`
+/// returns Pending without registering a waker when the TX buffer lacks
+/// room, so output stalls until some other interrupt (a received byte)
+/// polls the task again. `flush` does register the waker, so wait for the
+/// buffer to drain first; a chunk of `TX_CHUNK` then always fits.
+pub struct Paced<'a, 'd>(pub &'a mut BufferedUart<'d>);
+
+impl ErrorType for Paced<'_, '_> {
+    type Error = usart::Error;
+}
+
+impl Read for Paced<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, usart::Error> {
+        self.0.read(buf).await
+    }
+}
+
+impl Write for Paced<'_, '_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, usart::Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.0.flush().await?;
+        self.0.write(&buf[..buf.len().min(TX_CHUNK)]).await
+    }
+
+    async fn flush(&mut self) -> Result<(), usart::Error> {
+        self.0.flush().await
+    }
+}
+
+/// Byte counts of one bridge session. (Line errors are not available:
+/// the embassy buffered driver only logs framing / parity / overrun
+/// errors in its interrupt handler.)
 #[derive(Default)]
 pub struct Stats {
     pub to_uart: u32,
     pub from_uart: u32,
-    pub uart_errors: u32,
 }
 
 pub enum End {
-    /// User pressed the escape key.
-    Escape,
+    /// User pressed the escape key; this many bytes read after it were not
+    /// used (the caller can give them back to the terminal).
+    Escape { unused: usize },
     /// The terminal side closed (EOF).
     Eof,
 }
 
 /// Copy bytes both ways between `term` and the UART until the escape key
-/// or EOF on the terminal side. Errors on `term` are returned; UART line
-/// errors (framing, parity, overrun) are counted and skipped.
+/// or EOF on the terminal side. Errors on `term` are returned.
 pub async fn bridge<T: Read + Write>(
     term: &mut T,
     port: &mut PortGuard<'_>,
     stats: &mut Stats,
 ) -> Result<End, T::Error> {
-    let uart = &mut *port.uart;
+    // With 7 data bits + parity the USART puts the parity bit in bit 7 of
+    // the received byte: strip it.
+    let mask = if port.port.config().data_bits == 7 { 0x7F } else { 0xFF };
+    let mut uart = Paced(&mut port.uart);
     let mut from_term = [0u8; 256];
     let mut from_uart = [0u8; 256];
 
@@ -134,25 +174,23 @@ pub async fn bridge<T: Read + Write>(
                     return Ok(End::Eof);
                 }
                 let (data, escaped) = split_escape(&from_term[..n]);
-                if !data.is_empty() {
-                    if uart.write_all(data).await.is_err() {
-                        stats.uart_errors += 1;
-                    } else {
-                        stats.to_uart += data.len() as u32;
-                    }
+                if !data.is_empty() && uart.write_all(data).await.is_ok() {
+                    stats.to_uart += data.len() as u32;
                 }
                 if escaped {
                     let _ = uart.flush().await;
-                    return Ok(End::Escape);
+                    return Ok(End::Escape { unused: n - data.len() - 1 });
                 }
             }
-            Either::Second(r) => match r {
-                Ok(n) => {
+            Either::Second(r) => {
+                if let Ok(n) = r {
+                    for b in &mut from_uart[..n] {
+                        *b &= mask;
+                    }
                     term.write_all(&from_uart[..n]).await?;
                     stats.from_uart += n as u32;
                 }
-                Err(_) => stats.uart_errors += 1,
-            },
+            }
         }
     }
 }

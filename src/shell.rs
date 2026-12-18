@@ -7,10 +7,10 @@
 
 use core::fmt::{self, Write as _};
 
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use embedded_io_async::{ErrorType, Read, Write};
 use heapless::String;
-use term_core::lineedit::{Action, ERASE_CHAR, LineEditor, Prompt, PromptAction, View, ViewOut};
+use term_core::lineedit::{Action, ERASE_CHAR, LineEditor, Prompt, PromptAction, View, ViewOut, find_cpr};
 use zeroize::Zeroize;
 
 use crate::config::{PASSWORD_MAX, SaveError};
@@ -33,10 +33,17 @@ pub struct Who<'a> {
     pub cols: usize,
 }
 
-/// Terminal width assumed for SSH sessions and the serial console (the
-/// pty size is not known). Wider terminals work too: the line editor
-/// breaks long lines itself.
+/// Terminal width assumed for SSH sessions and the serial console until
+/// the terminal answers the width query (sunset does not pass on the pty
+/// size). Wider terminals work too: the line editor breaks lines itself.
 pub const REMOTE_COLS: usize = 80;
+/// Ask the terminal for its width: save cursor, move far right, report
+/// the cursor position, restore.
+const WIDTH_QUERY: &[u8] = b"\x1b7\x1b[999C\x1b[6n\x1b8";
+/// How long to wait for the answer (no answer: keep the assumed width).
+const WIDTH_QUERY_WAIT: Duration = Duration::from_millis(500);
+/// Widths outside this range are not believed.
+const WIDTH_RANGE: core::ops::RangeInclusive<usize> = 20..=1000;
 
 /// Clear the screen and home the cursor.
 const CLEAR_SCREEN: &[u8] = b"\x1b[2J\x1b[H";
@@ -102,6 +109,46 @@ impl<T: Read> Term<'_, T> {
                 }
             }
             return Ok(true);
+        }
+    }
+
+    /// Give back the last `n` bytes returned by `Read::read` (they are
+    /// still in the buffer), e.g. keys typed after the escape key.
+    pub(crate) fn unread(&mut self, n: usize) {
+        self.in_pos = self.in_pos.saturating_sub(n);
+    }
+
+    /// Query the terminal width and use it for the line view. The answer
+    /// is taken out of the input; keys typed meanwhile stay buffered.
+    async fn probe_width(&mut self) -> Result<(), T::Error>
+    where
+        T: Write,
+    {
+        self.io.write_all(WIDTH_QUERY).await?;
+        let _ = self.io.flush().await;
+        let deadline = Instant::now() + WIDTH_QUERY_WAIT;
+        loop {
+            if let Some((range, cols)) = find_cpr(&self.inbuf[self.in_pos..self.in_len]) {
+                let (start, end) = (self.in_pos + range.start, self.in_pos + range.end);
+                self.inbuf.copy_within(end..self.in_len, start);
+                self.in_len -= end - start;
+                if WIDTH_RANGE.contains(&cols) {
+                    self.view = View::new(cols);
+                }
+                return Ok(());
+            }
+            // Make room at the end of the buffer for more input.
+            self.inbuf.copy_within(self.in_pos..self.in_len, 0);
+            self.in_len -= self.in_pos;
+            self.in_pos = 0;
+            if self.in_len == IN_BUF {
+                return Ok(());
+            }
+            match with_deadline(deadline, self.io.read(&mut self.inbuf[self.in_len..])).await {
+                Ok(Ok(n)) if n > 0 => self.in_len += n,
+                Ok(Err(e)) => return Err(e),
+                _ => return Ok(()), // timeout or EOF (seen again by the next read)
+            }
         }
     }
 
@@ -213,7 +260,18 @@ impl<T: ErrorType> ErrorType for Term<'_, T> {
 
 impl<T: Read> Read for Term<'_, T> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, T::Error> {
-        if buf.is_empty() || !self.fill().await? {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Raw data: drop the LF of a CR LF Enter only if it has already
+        // arrived with the CR; never hold back a later, real LF.
+        if self.skip_lf {
+            self.skip_lf = false;
+            if self.in_pos < self.in_len && self.inbuf[self.in_pos] == b'\n' {
+                self.in_pos += 1;
+            }
+        }
+        if !self.fill().await? {
             return Ok(0);
         }
         let n = buf.len().min(self.in_len - self.in_pos);
@@ -286,19 +344,32 @@ async fn prompt_loop<T: Read + Write, const N: usize>(
 /// successful login and comes back to the prompt on logout.
 pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Result<(), T::Error> {
     let mut t = Term::new(io, true, crate::vt::COLS);
+    // Clear the screen only for a new login after a session, so messages
+    // ("Login incorrect", "input too long", ^C) stay readable.
+    let mut fresh = true;
     loop {
-        // Whatever the last session left behind (modes, charsets, colours).
-        t.raw(RESET_TERMINAL).await?;
-        out!(t, "STM32H753 SSH terminal ({})  {}\n\n{} login: ", env!("CARGO_PKG_VERSION"), tty, hostname());
+        if fresh {
+            // Whatever the last session left behind (modes, charsets, colours).
+            t.raw(RESET_TERMINAL).await?;
+            out!(t, "STM32H753 SSH terminal ({})  {}\n", env!("CARGO_PKG_VERSION"), tty);
+            fresh = false;
+        }
+        out!(t, "\n{} login: ", hostname());
         let Some(user) = read_line::<T, LOGIN_NAME_MAX>(&mut t, true).await? else { continue };
         out!(t, "Password: ");
-        let Some(mut pw) = read_line::<T, PASSWORD_MAX>(&mut t, false).await? else { continue };
+        let Some(mut pw) = read_line::<T, PASSWORD_MAX>(&mut t, false).await? else {
+            // Cancelled or too long: a failed attempt, with the same delay.
+            out!(t, "Login incorrect\n");
+            Timer::after_secs(LOGIN_FAIL_DELAY_S).await;
+            continue;
+        };
         // Evaluate both so timing does not reveal which one was wrong.
         let ok = crate::ssh::user_matches(&user) & crate::ssh::password_matches(ctx, &pw);
         pw.as_mut_str().zeroize();
         if ok {
             let who = Who { user: &user, tty, cols: crate::vt::COLS };
             interactive(&mut t, ctx, &who).await?;
+            fresh = true;
         } else {
             out!(t, "\nLogin incorrect\n");
             Timer::after_secs(LOGIN_FAIL_DELAY_S).await;
@@ -322,6 +393,7 @@ pub async fn run_interactive<T: Read + Write>(io: &mut T, ctx: &Ctx, who: &Who<'
 async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<'_>) -> Result<(), T::Error> {
     let user = who.user;
 
+    t.probe_width().await?;
     out!(t, "\nSTM32H753 SSH terminal ({})\nType 'help' for commands.\n\n", env!("CARGO_PKG_VERSION"));
     t.prompt(user).await?;
 

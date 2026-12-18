@@ -27,6 +27,10 @@ enum St {
 }
 
 const BODY_MAX: usize = 24;
+/// Longest descriptor dump (0x81) believed. USB descriptors are a few
+/// hundred bytes; a larger length is line noise, and skipping it would
+/// ignore the keyboard for up to 64 KiB of input.
+pub const DESC_MAX: usize = 1024;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
@@ -127,7 +131,12 @@ impl Parser {
             0x81 => {
                 // port, len_lo, len_hi, then descriptor + PID(2) + CHK(1)
                 let n = usize::from(body[1]) | (usize::from(body[2]) << 8);
-                self.st = St::Skip(n + 3);
+                if n > DESC_MAX {
+                    self.stats.resyncs += 1;
+                    self.st = St::Hdr0;
+                } else {
+                    self.st = St::Skip(n + 3);
+                }
                 None
             }
             0x83 | 0x88 => {

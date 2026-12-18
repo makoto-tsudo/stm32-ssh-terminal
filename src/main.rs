@@ -94,8 +94,10 @@ async fn link_task(stack: Stack<'static>, mut led: Output<'static>) -> ! {
 #[embassy_executor::task]
 async fn console_task(ctx: &'static Ctx, mut uart: BufferedUart<'static>) -> ! {
     let who = shell::Who { user: "console", tty: "console", cols: shell::REMOTE_COLS };
+    // Paced: see uart::Paced (output would otherwise stall past 1 KiB).
+    let mut io = uart::Paced(&mut uart);
     loop {
-        if let Err(e) = shell::run_interactive(&mut uart, ctx, &who).await {
+        if let Err(e) = shell::run_interactive(&mut io, ctx, &who).await {
             warn!("console: {:?}", e);
         }
         Timer::after_millis(100).await;
@@ -125,7 +127,9 @@ async fn main(spawner: Spawner) -> ! {
             prediv: PllPreDiv::DIV4, // 16 MHz
             mul: PllMul::MUL50,      // 800 MHz VCO
             divp: Some(PllDiv::DIV2), // 400 MHz
-            divq: None,
+            // 100 MHz: SPI1 (RA8875) takes its kernel clock from PLL1_Q
+            // (the reset value of SPI123SEL); without it Spi::new panics.
+            divq: Some(PllDiv::DIV8),
             divr: None,
         });
         config.rcc.sys = Sysclk::PLL1_P; // 400 MHz

@@ -274,6 +274,8 @@ async fn pump<T: Read + Write>(
                     return Ok(());
                 }
                 if escaped {
+                    // Keys typed after the escape key go back to the shell.
+                    t.unread(n - data.len() - 1);
                     if !matches!(note.get(), Note::Exit(_)) {
                         note.set(Note::Escaped);
                     }
