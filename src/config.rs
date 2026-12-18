@@ -107,9 +107,10 @@ impl Store {
                     (seed.unwrap_or_else(crate::rng::bytes), Settings::new_default([0; 32]))
                 }
             },
-            Boot::Damaged(records) => {
+            Boot::Damaged(mut records) => {
                 damaged = true;
                 let seed = records.iter().find_map(hostkey::parse);
+                records.zeroize();
                 if seed.is_none() {
                     warn!("no readable host key: using a temporary one until the next save");
                 }

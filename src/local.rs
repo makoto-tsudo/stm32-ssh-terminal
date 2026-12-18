@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use defmt::{info, warn};
 use embassy_futures::select::{Either, select};
+use embassy_futures::yield_now;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::spi::Spi;
@@ -148,7 +149,12 @@ impl LocalTty {
         Self { vt: Vt::new(), lcd, top: 0, cursor_drawn: None, font: font() }
     }
 
-    fn render(&mut self) {
+    /// Bring the LCD up to date with the emulator.
+    ///
+    /// SPI to the RA8875 is blocking and everything (SSH, network, UART
+    /// bridges) runs on one executor: a screen of wide glyphs takes about a
+    /// second. So give the other tasks a turn after every row.
+    async fn render(&mut self) {
         let scrolled = self.vt.take_scrolled();
         if scrolled > 0 {
             if HW_SCROLL {
@@ -166,10 +172,14 @@ impl LocalTty {
         }
         for row in 0..ROWS {
             let dirty = self.vt.take_dirty(row);
+            if dirty == 0 {
+                continue;
+            }
             let bits = render::with_wide_partners(&self.vt, row, dirty);
             for (start, end) in render::runs(bits) {
                 self.draw_cells(row, start, end, false);
             }
+            yield_now().await;
         }
         if self.vt.cursor_visible {
             let (r, c) = (self.vt.cursor_y, self.vt.cursor_x);
@@ -212,7 +222,7 @@ impl Write for LocalTty {
             push_input(&self.vt.replies);
             self.vt.replies.clear();
         }
-        self.render();
+        self.render().await;
         Ok(buf.len())
     }
 

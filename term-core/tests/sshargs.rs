@@ -10,6 +10,8 @@ fn destinations() {
     assert_eq!(p("bob@10.0.0.1"), Ok(("bob".into(), "10.0.0.1".into(), 22, "".into())));
     assert_eq!(p("-p 2222 -l carol h"), Ok(("carol".into(), "h".into(), 2222, "".into())));
     assert_eq!(p("h uname -a"), Ok(("admin".into(), "h".into(), 22, "uname -a".into())));
+    // Like OpenSSH: the last '@' separates the host.
+    assert_eq!(p("me@corp.example@h"), Ok(("me@corp.example".into(), "h".into(), 22, "".into())));
 }
 
 #[test]

@@ -32,7 +32,8 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>, default_user: &'a str)
             None => return Err("missing destination"),
         }
     };
-    let (user, host) = match dest.split_once('@') {
+    // Split at the last '@', like OpenSSH: user names may contain '@'.
+    let (user, host) = match dest.rsplit_once('@') {
         Some((u, h)) => (u, h),
         None => (user.unwrap_or(default_user), dest),
     };
