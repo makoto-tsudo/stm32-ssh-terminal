@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[workspace]
+members = ["term-core"]
+
 [dependencies]
+term-core = { path = "term-core" }
 embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32h753zi", "time-driver-tim2", "exti", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-time = { version = "0.5.2", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }

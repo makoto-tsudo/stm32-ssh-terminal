@@ -217,9 +217,9 @@ pi@raspberrypi:~ $
 - **フォントの状態の確認**: `lcd` コマンドで、組み込まれている字形の数を確認できます。
 
 ### キーボード入力の構成（USB ホスト対応への備え）
-キーボードからの入力は「HID ブートレポート（8バイト）→ キーコード列」に変換する共通部分（`src/keyboard.rs`、`local::KeyboardInput`）を通ります。CH9350L はその入力元の1つ（`local::ch9350_task`）です。embassy-stm32 0.7.0 で USB ホストが使えるようになったら、USB キーボードからレポートを受け取って `KeyboardInput::report()` に渡すタスクを追加するだけで対応できます。
+キーボードからの入力は「HID ブートレポート（8バイト）→ キーコード列」に変換する共通部分（`term-core/src/keyboard.rs`、`local::KeyboardInput`）を通ります。CH9350L はその入力元の1つ（`local::ch9350_task`）です。embassy-stm32 0.7.0 で USB ホストが使えるようになったら、USB キーボードからレポートを受け取って `KeyboardInput::report()` に渡すタスクを追加するだけで対応できます。
 
-**CH9350L のフレーム形式について**: WCH の公式データシートは確認できていません。複数のオープンソース実装（sjmf/kvm-serial、vhp8rc7p/esp-ch9350、joetrs/ESP32_CH9350_KEY）の記述が一致する形式で実装しています。キーが反応しない場合は、`kbd` で `reports` と `errors` の数を確認してください。
+**CH9350L のフレーム形式について**: WCH の公式データシートは確認できていません。複数のオープンソース実装（sjmf/kvm-serial、vhp8rc7p/esp-ch9350、joetrs/ESP32_CH9350_KEY）の記述が一致する形式で実装しています。キーが反応しない場合は、`kbd` で `reports`、`errors`、`resyncs` の数を確認してください。`resyncs` が増え続けるときは、フレームの区切りを見失っています（配線のノイズ、ボーレートの違い、または未対応のフレーム形式）。
 
 ## UART ブリッジ
 SSH のセッション（またはローカルコンソール）を、ボードの UART にそのまま中継します。別の機器のシリアルコンソールを、ネットワーク越しに操作するための機能です。
@@ -261,35 +261,62 @@ NUCLEO の USB（ST-LINK）は仮想 COM ポートとして見えます。TeraTe
 - **同時接続**: 2セッションまで。3つ目の接続は TCP RST で拒否します。
 
 ## 構成
+コードは 2 つのクレートに分かれています。
+
+- **ファームウェア本体**（ルートのクレート）: ハードウェアやネットワークを使う部分です。
+- **`term-core`**: ハードウェアに依存しない部分です。PC 上で単体テストを実行できます。
+
+### ファームウェア（`src/`）
 | ファイル | 役割 |
 |---|---|
 | `src/main.rs` | クロック、GPIO、Ethernet、ネットワークスタックの初期化、タスクの起動 |
-| `src/ssh.rs` | SSH セッション（認証、チャネル、シェルと exec の振り分け） |
-| `src/shell.rs` | 行エディタとコマンド（`embedded_io_async` の Read/Write に対してジェネリックで、SSH とコンソールの両方で使う） |
-| `src/client.rs` | `ssh` コマンド（DNS、ホスト鍵の TOFU 確認、鍵認証とパスワード認証、データの中継） |
-| `src/config.rs` | Flash 上の設定（パスワードのハッシュ、authorized_keys、known_hosts、クライアント鍵）と PBKDF2 |
-| `src/codec.rs` | base64、OpenSSH 形式の公開鍵行の解析と生成 |
-| `src/ra8875.rs` | RA8875 の SPI ドライバ（テキストモード、ハードウェアスクロール） |
-| `src/vt.rs` | VT100/xterm 端末エミュレータ（ハードウェアに依存しない） |
-| `src/keyboard.rs` | HID レポートからキー入力への変換（US/JIS 配列、ハードウェアに依存しない） |
-| `src/ch9350.rs` | CH9350L のフレーム解析（ハードウェアに依存しない） |
-| `src/local.rs` | 単体端末（描画、入力パイプ、CH9350L のタスク） |
-| `src/uart.rs` | UART ポート（排他制御、通信設定）とブリッジのループ |
+| `src/ctx.rs` | セッション間で共有する状態（LED、ボタン、セッション一覧）、名前解決、TCP ソケットの設定、IPv4 設定の切り替え |
+| `src/ssh.rs` | SSH サーバー（認証、チャネル、シェルと exec の振り分け） |
+| `src/shell.rs` | シェルの本体（端末出力、行エディタの駆動、コマンドの振り分け）。`embedded_io_async` の Read/Write に対してジェネリックで、SSH、コンソール、LCD のどれでも使う |
+| `src/shell/net.rs` | `net`、`ip`、`hostname`、`date`、`ntp`、`tz` |
+| `src/shell/auth.rs` | `passwd`、`auth`、`authkey`、`clientkey`、`knownhosts` |
+| `src/shell/system.rs` | `status`、`who`、`uart`、`bridge`、`kbd`、`lcd`、`led`、`reboot` |
+| `src/client.rs` | `ssh` コマンド（ホスト鍵の TOFU 確認、鍵認証とパスワード認証、データの中継） |
+| `src/config.rs` | 設定の Flash への読み書き（形式は `term-core` の `settings.rs`） |
 | `src/hostkey.rs` | ホスト鍵の生成、Flash への保存と読み込み、フィンガープリントの計算 |
+| `src/clock.rs` | 時計の状態と NTP 同期タスク |
+| `src/uart.rs` | UART ポート（排他制御、通信設定）とブリッジのループ |
+| `src/ra8875.rs` | RA8875 の SPI ドライバ（テキストモード、ハードウェアスクロール、BTE による文字描画） |
+| `src/local.rs` | 単体端末（描画の実行、入力パイプ、CH9350L のタスク） |
 | `src/rng.rs` | ハードウェア RNG の共有と getrandom へのフック |
-| `src/jfont.rs` | 全角フォントの形式と検索（ハードウェアに依存しない） |
+
+### ハードウェアに依存しない部分（`term-core/src/`）
+| ファイル | 役割 |
+|---|---|
+| `vt.rs` | VT100/xterm 端末エミュレータ |
+| `render.rs` | 端末画面のどこをどう描き直すかの計画（描き直す範囲、全角文字、同じ色の文字のまとめ） |
+| `lineedit.rs` | シェルの行エディタ（履歴、エスケープシーケンス）とプロンプト入力 |
+| `settings.rs` | 設定の型、PBKDF2、Flash 上の記録形式（エンコードとデコード） |
+| `keyboard.rs` | HID レポートからキー入力への変換（US/JIS 配列） |
+| `ch9350.rs` | CH9350L のフレーム解析 |
+| `jfont.rs` | 全角フォントの形式と検索 |
+| `sntp.rs` | SNTP パケット、時刻差の計算、暦とタイムゾーン |
+| `netcfg.rs` | 固定 IP 設定とホスト名の解析・検証 |
+| `serial.rs` | UART の通信設定（`bridge` の引数）とエスケープキー |
+| `sshargs.rs` | `ssh` コマンドの引数の解析 |
+| `codec.rs` | base64、OpenSSH 形式の公開鍵行の解析と生成 |
+
+テストは `term-core/tests/` にあり、PC 上で次のコマンドで実行します（`.cargo/config.toml` の別名）。
+```powershell
+cargo test-core
+```
+
+### その他
+| ファイル | 役割 |
+|---|---|
 | `tools/mkfont.py` | BDF フォントからファームウェア用フォントへの変換（PC で実行） |
 | `fonts/jfont16.bin` | 変換済みの東雲 16 ドットフォント（なくてもビルドはできる） |
-| `BOM.md` | 部品表 |
 | `fonts/SHINONOME-LICENSE.txt` | 東雲フォントのライセンス（Public Domain）と入手元 |
-| `src/sntp.rs` | SNTP パケット、時刻差の計算、暦とタイムゾーン（ハードウェアに依存しない） |
-| `src/clock.rs` | 時計の状態と NTP 同期タスク |
-| `src/netcfg.rs` | 固定 IP 設定の型と解析・検証（ハードウェアに依存しない） |
-| `src/ctx.rs` | セッション間で共有する状態（LED、ボタン、セッション一覧） |
+| `BOM.md` | 部品表 |
 
 ## メモ
 - **Flash の構成**: 最終セクタ（bank 2 / sector 7、`0x081E_0000`、128 KiB）を設定の保存用に確保しているため、プログラム領域は 1920 KiB です（`memory.x`）。セクタ内は、`+0x000` にホスト鍵、`+0x400` に設定を置いています。工場出荷状態に戻したいときは、このセクタを消去してください（`probe-rs erase` を使うと全体が消えます）。
-- **設定を保存するときの動作**: Flash はセクタ単位でしか消去できないため、設定を変更するたびに、セクタを消去してからホスト鍵と設定を書き直します。消去には1〜2秒かかり、その間は全セッションの通信が止まります。また、書き込み中に電源が切れると両方とも失われ、次回起動時にホスト鍵が作り直されます。
+- **設定を保存するときの動作**: Flash はセクタ単位でしか消去できないため、設定を変更するたびに、セクタを消去してからホスト鍵と設定を書き直します。消去には1〜2秒かかり、その間は全セッションの通信が止まります。また、書き込み中に電源が切れると両方とも失われ、次回起動時にホスト鍵が作り直されます。ホスト鍵を作り直すときも同じ手順で、設定は消さずに書き戻します。
 - **RAM の配置**: AXI SRAM（`0x2400_0000`）に置いています。Ethernet の DMA は DTCM にアクセスできないため、`memory.x` の RAM を DTCM に変えないでください。
 - **exit status**: sunset-async 0.6 の公開版にはまだ exit-status を送る API がありません。そのため、`ssh host cmd` で実行したときの終了コードは意味を持ちません。
 - **MAC アドレス**: チップ UID から作るローカル管理アドレス（`02:xx:…`）です。

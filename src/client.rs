@@ -8,8 +8,6 @@
 use core::cell::Cell;
 
 use embassy_futures::select::{Either, select};
-use embassy_net::IpAddress;
-use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
@@ -19,91 +17,58 @@ use embedded_io_async::{Read, Write};
 use heapless::{String, Vec};
 use sunset::{CliEvent, PubKey, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
+use term_core::serial::{ESCAPE_NAME, split_escape};
+use term_core::sshargs::{self, Target};
 use zeroize::Zeroize;
 
-use crate::config::{HOST_MAX, KnownHost, PASSWORD_MAX};
-use crate::ctx::Ctx;
+use crate::config::{KnownHost, PASSWORD_MAX};
+use crate::ctx::{Ctx, TCP_BUF, tune_tcp};
 use crate::hostkey::fingerprint;
 use crate::shell::{Term, read_line};
-use crate::uart::{ESCAPE, ESCAPE_NAME};
 
-const CMD_MAX: usize = 128;
 const MAX_PASSWORD_PROMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Size requested for the remote pty.
+const PTY_COLS: u32 = 80;
+const PTY_ROWS: u32 = 24;
+const PTY_TERM: &str = "xterm-256color";
 
 enum Fail<E> {
     Ssh(sunset::Error),
     Term(E),
 }
 
-/// Parsed command line.
-struct Target<'a> {
-    user: &'a str,
-    host: &'a str,
-    port: u16,
-    command: String<CMD_MAX>,
+impl<E> From<sunset::Error> for Fail<E> {
+    fn from(e: sunset::Error) -> Self {
+        Fail::Ssh(e)
+    }
 }
 
-fn parse_args<'a>(mut args: impl Iterator<Item = &'a str>, default_user: &'a str) -> Result<Target<'a>, &'static str> {
-    let mut port = 22u16;
-    let mut user: Option<&str> = None;
-    let dest = loop {
-        match args.next() {
-            Some("-p") => port = args.next().and_then(|p| p.parse().ok()).ok_or("-p needs a port number")?,
-            Some("-l") => user = Some(args.next().ok_or("-l needs a user name")?),
-            Some(a) if a.starts_with('-') => return Err("unknown option"),
-            Some(a) => break a,
-            None => return Err("missing destination"),
-        }
-    };
-    let (user, host) = match dest.split_once('@') {
-        Some((u, h)) => (u, h),
-        None => (user.unwrap_or(default_user), dest),
-    };
-    if host.is_empty() || host.len() > HOST_MAX || user.is_empty() {
-        return Err("bad destination");
-    }
-    let mut command = String::new();
-    for (i, a) in args.enumerate() {
-        if (i > 0 && command.push(' ').is_err()) || command.push_str(a).is_err() {
-            return Err("command too long");
-        }
-    }
-    Ok(Target { user, host, port, command })
-}
+/// The shell's terminal, shared between the protocol loop and the data pump.
+type SharedTerm<'t, 'io, T> = Mutex<NoopRawMutex, &'t mut Term<'io, T>>;
 
 pub async fn run<'a, T: Read + Write>(
     t: &mut Term<'_, T>,
     ctx: &Ctx,
     args: impl Iterator<Item = &'a str>,
 ) -> Result<(), T::Error> {
-    let target = match parse_args(args, crate::ssh::USER) {
+    let target = match sshargs::parse(args, crate::ssh::USER) {
         Ok(t) => t,
         Err(e) => {
-            t.print(format_args!("ssh: {}\nusage: ssh [-p port] [-l user] [user@]host [command...]\n", e)).await?;
+            t.print(format_args!("ssh: {}\n{}\n", e, sshargs::USAGE)).await?;
             return Ok(());
         }
     };
 
-    // Resolve.
-    let addr: IpAddress = match target.host.parse::<core::net::Ipv4Addr>() {
-        Ok(ip) => IpAddress::Ipv4(ip),
-        Err(_) => match ctx.stack.dns_query(target.host, DnsQueryType::A).await {
-            Ok(v) if !v.is_empty() => v[0],
-            _ => {
-                t.print(format_args!("ssh: could not resolve hostname {}\n", target.host)).await?;
-                return Ok(());
-            }
-        },
+    let Some(addr) = ctx.resolve(target.host).await else {
+        t.print(format_args!("ssh: could not resolve hostname {}\n", target.host)).await?;
+        return Ok(());
     };
 
-    // Connect.
-    let mut rx_tcp = [0u8; 1600];
-    let mut tx_tcp = [0u8; 1600];
+    let mut rx_tcp = [0u8; TCP_BUF];
+    let mut tx_tcp = [0u8; TCP_BUF];
     let mut socket = TcpSocket::new(ctx.stack, &mut rx_tcp, &mut tx_tcp);
-    socket.set_nagle_enabled(false);
-    socket.set_keep_alive(Some(Duration::from_secs(30)));
-    socket.set_timeout(Some(Duration::from_secs(120)));
+    tune_tcp(&mut socket);
     match with_timeout(CONNECT_TIMEOUT, socket.connect((addr, target.port))).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -140,11 +105,11 @@ async fn session<T: Read + Write>(
 
     // The terminal is used by the event loop (host key / password prompts)
     // until the session opens, then exclusively by the data pump.
-    let term = Mutex::<NoopRawMutex, &mut Term<'_, T>>::new(t);
+    let term: SharedTerm<'_, '_, T> = Mutex::new(t);
     let launch = Channel::<NoopRawMutex, ChanInOut<'_>, 1>::new();
     let note = Cell::new(Note::None);
     let session_open = Cell::new(false);
-    let client_key = SignKey::Ed25519(ctx.config.with(|s| s.client_key()));
+    let client_key = SignKey::Ed25519(ctx.config.with(crate::config::client_key));
 
     let prog_loop = async {
         let mut io: Option<ChanInOut<'_>> = None;
@@ -152,86 +117,61 @@ async fn session<T: Read + Write>(
         let mut password_prompts = 0u32;
         loop {
             let mut ph = ProgressHolder::new();
-            let ev = cli.progress(&mut ph).await.map_err(Fail::Ssh)?;
-            match ev {
+            match cli.progress(&mut ph).await? {
                 CliEvent::Hostkey(h) => {
-                    let key = match h.hostkey().map_err(Fail::Ssh)? {
-                        PubKey::Ed25519(k) => Some(k.key.0),
-                        _ => None,
-                    };
-                    let accept = match key {
-                        Some(key) => check_hostkey(&term, ctx, target, &key, session_open.get(), &note).await?,
-                        None => {
+                    let accept = match h.hostkey()? {
+                        PubKey::Ed25519(k) => {
+                            check_hostkey(&term, ctx, target, &k.key.0, session_open.get(), &note).await?
+                        }
+                        _ => {
                             note.set(Note::UnsupportedHostKey);
                             false
                         }
                     };
-                    if accept { h.accept() } else { h.reject() }.map_err(Fail::Ssh)?;
+                    if accept { h.accept() } else { h.reject() }?;
                 }
                 CliEvent::Banner(b) => {
                     if let Ok(text) = b.banner() {
-                        let mut t = term.lock().await;
-                        for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
-                            let mut s = [0u8; 4];
-                            t.write_str(c.encode_utf8(&mut s)).await.map_err(Fail::Term)?;
-                        }
+                        print_banner(&term, text).await.map_err(Fail::Term)?;
                     }
                 }
-                CliEvent::Username(u) => u.username(target.user).map_err(Fail::Ssh)?,
+                CliEvent::Username(u) => u.username(target.user)?,
                 CliEvent::Pubkey(p) => {
                     if !pubkey_offered {
                         pubkey_offered = true;
-                        p.pubkey(client_key.clone())
+                        p.pubkey(client_key.clone())?
                     } else {
-                        p.skip()
+                        p.skip()?
                     }
-                    .map_err(Fail::Ssh)?
                 }
-                CliEvent::AgentSign(k) => k.skip().map_err(Fail::Ssh)?,
+                CliEvent::AgentSign(k) => k.skip()?,
                 CliEvent::Password(p) => {
                     if password_prompts >= MAX_PASSWORD_PROMPTS {
                         note.set(Note::AuthFailed);
-                        p.skip().map_err(Fail::Ssh)?;
+                        p.skip()?;
                         continue;
                     }
                     password_prompts += 1;
-                    let mut t = term.lock().await;
-                    t.print(format_args!("{}@{}'s password: ", target.user, target.host)).await.map_err(Fail::Term)?;
-                    let pw = read_line::<T, PASSWORD_MAX>(&mut t, false).await.map_err(Fail::Term)?;
-                    drop(t);
-                    match pw {
+                    match ask_password(&term, target).await.map_err(Fail::Term)? {
                         Some(mut pw) => {
                             let r = p.password(pw.as_str());
                             pw.as_mut_str().zeroize();
-                            r.map_err(Fail::Ssh)?;
+                            r?;
                         }
                         None => {
                             note.set(Note::Cancelled);
-                            p.skip().map_err(Fail::Ssh)?;
+                            p.skip()?;
                         }
                     }
                 }
                 CliEvent::Authenticated => {
                     // Release the session lock so we can open a channel.
                     drop(ph);
-                    io = Some(cli.open_session_pty().await.map_err(Fail::Ssh)?);
+                    io = Some(cli.open_session_pty().await?);
                 }
                 CliEvent::SessionOpened(mut opener) => {
-                    let pty = sunset::Pty {
-                        term: String::try_from("xterm-256color").unwrap_or_default(),
-                        cols: 80,
-                        rows: 24,
-                        width: 0,
-                        height: 0,
-                        modes: Vec::new(),
-                    };
-                    opener.pty(pty).map_err(Fail::Ssh)?;
-                    if target.command.is_empty() {
-                        opener.shell()
-                    } else {
-                        opener.exec(target.command.as_str())
-                    }
-                    .map_err(Fail::Ssh)?;
+                    opener.pty(pty_request())?;
+                    if target.command.is_empty() { opener.shell() } else { opener.exec(target.command.as_str()) }?;
                     if let Some(io) = io.take() {
                         session_open.set(true);
                         let _ = launch.try_send(io);
@@ -251,39 +191,7 @@ async fn session<T: Read + Write>(
     let pump = async {
         let mut io = launch.receive().await;
         let mut t = term.lock().await;
-        t.print(format_args!("[connected to {}; {} disconnects]\n", target.host, ESCAPE_NAME))
-            .await
-            .map_err(Fail::Term)?;
-        let mut from_term = [0u8; 256];
-        let mut from_remote = [0u8; 512];
-        loop {
-            match select(t.io.read(&mut from_term), io.read(&mut from_remote)).await {
-                Either::First(r) => {
-                    let n = r.map_err(Fail::Term)?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    let data = &from_term[..n];
-                    let (data, escaped) = match data.iter().position(|&b| b == ESCAPE) {
-                        Some(p) => (&data[..p], true),
-                        None => (data, false),
-                    };
-                    if !data.is_empty() && io.write_all(data).await.is_err() {
-                        return Ok(());
-                    }
-                    if escaped {
-                        if !matches!(note.get(), Note::Exit(_)) {
-                            note.set(Note::Escaped);
-                        }
-                        return Ok(());
-                    }
-                }
-                Either::Second(r) => match r {
-                    Ok(n) if n > 0 => t.raw(&from_remote[..n]).await.map_err(Fail::Term)?,
-                    _ => return Ok(()), // remote closed the channel
-                },
-            }
-        }
+        pump(&mut t, &mut io, target, &note).await
     };
 
     let (mut rsock, mut wsock) = socket.split();
@@ -302,9 +210,79 @@ async fn session<T: Read + Write>(
     }
 }
 
+fn pty_request() -> sunset::Pty {
+    sunset::Pty {
+        term: String::try_from(PTY_TERM).unwrap_or_default(),
+        cols: PTY_COLS,
+        rows: PTY_ROWS,
+        width: 0,
+        height: 0,
+        modes: Vec::new(),
+    }
+}
+
+/// Show the server's banner, without control characters.
+async fn print_banner<T: Read + Write>(term: &SharedTerm<'_, '_, T>, text: &str) -> Result<(), T::Error> {
+    let mut t = term.lock().await;
+    for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
+        let mut s = [0u8; 4];
+        t.write_str(c.encode_utf8(&mut s)).await?;
+    }
+    Ok(())
+}
+
+/// Prompt for the remote password. None if the user cancelled.
+async fn ask_password<T: Read + Write>(
+    term: &SharedTerm<'_, '_, T>,
+    target: &Target<'_>,
+) -> Result<Option<String<PASSWORD_MAX>>, T::Error> {
+    let mut t = term.lock().await;
+    t.print(format_args!("{}@{}'s password: ", target.user, target.host)).await?;
+    read_line::<T, PASSWORD_MAX>(&mut t, false).await
+}
+
+/// Copy data between the terminal and the session channel until either side
+/// closes or the user presses the escape key.
+async fn pump<T: Read + Write>(
+    t: &mut Term<'_, T>,
+    io: &mut ChanInOut<'_>,
+    target: &Target<'_>,
+    note: &Cell<Note>,
+) -> Result<(), Fail<T::Error>> {
+    t.print(format_args!("[connected to {}; {} disconnects]\n", target.host, ESCAPE_NAME))
+        .await
+        .map_err(Fail::Term)?;
+    let mut from_term = [0u8; 256];
+    let mut from_remote = [0u8; 512];
+    loop {
+        match select(t.io.read(&mut from_term), io.read(&mut from_remote)).await {
+            Either::First(r) => {
+                let n = r.map_err(Fail::Term)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let (data, escaped) = split_escape(&from_term[..n]);
+                if !data.is_empty() && io.write_all(data).await.is_err() {
+                    return Ok(());
+                }
+                if escaped {
+                    if !matches!(note.get(), Note::Exit(_)) {
+                        note.set(Note::Escaped);
+                    }
+                    return Ok(());
+                }
+            }
+            Either::Second(r) => match r {
+                Ok(n) if n > 0 => t.raw(&from_remote[..n]).await.map_err(Fail::Term)?,
+                _ => return Ok(()), // remote closed the channel
+            },
+        }
+    }
+}
+
 /// Trust-on-first-use host key check against `knownhosts` in flash.
 async fn check_hostkey<T: Read + Write>(
-    term: &Mutex<NoopRawMutex, &mut Term<'_, T>>,
+    term: &SharedTerm<'_, '_, T>,
     ctx: &Ctx,
     target: &Target<'_>,
     key: &[u8; 32],
@@ -373,17 +351,11 @@ async fn check_hostkey<T: Read + Write>(
         Ok(Ok(())) => {
             t.print(format_args!("Warning: Permanently added '{}' (ED25519) to the list of known hosts.\n", target.host))
                 .await
-                .map_err(Fail::Term)?;
         }
-        Ok(Err(())) => {
-            t.print(format_args!("Warning: known hosts list is full; key not saved ('knownhosts del').\n"))
-                .await
-                .map_err(Fail::Term)?;
-        }
-        Err(_) => {
-            t.print(format_args!("Warning: could not save the host key to flash.\n")).await.map_err(Fail::Term)?;
-        }
+        Ok(Err(())) => t.write_str("Warning: known hosts list is full; key not saved ('knownhosts del').\n").await,
+        Err(_) => t.write_str("Warning: could not save the host key to flash.\n").await,
     }
+    .map_err(Fail::Term)?;
     Ok(true)
 }
 

@@ -15,7 +15,7 @@ use subtle::ConstantTimeEq;
 use sunset::{ChanHandle, PubKey, ServEvent};
 use sunset_async::{ProgressHolder, SSHServer};
 
-use crate::ctx::{Ctx, MAX_SESSIONS, SessionInfo, UserName};
+use crate::ctx::{Ctx, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
 use crate::shell;
 
 const SSH_PORT: u16 = 22;
@@ -67,6 +67,9 @@ pub(crate) fn user_matches(user: &str) -> bool {
     ct_str_eq(user, USER)
 }
 
+/// Time the client gets to close the connection after the channel closed.
+const CLOSE_GRACE: Duration = Duration::from_secs(3);
+
 pub enum Request {
     Shell,
     Exec(String<EXEC_MAX>),
@@ -74,14 +77,12 @@ pub enum Request {
 
 #[embassy_executor::task(pool_size = MAX_SESSIONS)]
 pub async fn ssh_task(ctx: &'static Ctx, slot: usize) -> ! {
-    let mut rx_tcp = [0u8; 1600];
-    let mut tx_tcp = [0u8; 1600];
+    let mut rx_tcp = [0u8; TCP_BUF];
+    let mut tx_tcp = [0u8; TCP_BUF];
 
     loop {
         let mut socket = TcpSocket::new(ctx.stack, &mut rx_tcp, &mut tx_tcp);
-        socket.set_nagle_enabled(false);
-        socket.set_keep_alive(Some(Duration::from_secs(30)));
-        socket.set_timeout(Some(Duration::from_secs(120)));
+        tune_tcp(&mut socket);
 
         if let Err(e) = socket.accept(SSH_PORT).await {
             warn!("[ssh{}] accept error: {:?}", slot, e);
@@ -115,7 +116,13 @@ async fn session(
     let serv = SSHServer::new(&mut ssh_rx, &mut ssh_tx);
 
     let chan_pipe = Channel::<NoopRawMutex, (ChanHandle, Request), 1>::new();
+    // Set on successful authentication. Only `USER` can log in.
     let user = RefCell::new(UserName::new());
+    let set_user = || {
+        let mut u = user.borrow_mut();
+        u.clear();
+        let _ = u.push_str(USER);
+    };
 
     // Answers protocol events: host key, auth, channel/pty/shell requests.
     let prog_loop = async {
@@ -135,11 +142,9 @@ async fn session(
                     }
                     ServEvent::PasswordAuth(a) => {
                         // Non-short-circuit `&`: timing does not reveal which part failed.
-                        let ok = a.matches_username(USER) & password_ok(ctx, a.password().unwrap_or(""));
+                        let ok = user_matches(a.username().unwrap_or("")) & password_ok(ctx, a.password().unwrap_or(""));
                         if ok {
-                            let mut u = user.borrow_mut();
-                            u.clear();
-                            let _ = u.push_str(a.username().unwrap_or("?"));
+                            set_user();
                             a.allow()?;
                         } else {
                             warn!("[ssh{}] password auth failed", slot);
@@ -154,11 +159,9 @@ async fn session(
                             PubKey::Ed25519(k) => ctx.config.with(|s| s.is_authorized(&k.key.0)),
                             _ => false,
                         };
-                        let user_ok = ct_str_eq(a.username().unwrap_or(""), USER);
+                        let user_ok = user_matches(a.username().unwrap_or(""));
                         if key_ok & user_ok {
-                            let mut u = user.borrow_mut();
-                            u.clear();
-                            let _ = u.push_str(USER);
+                            set_user();
                             a.allow()?;
                         } else {
                             a.reject()?;
@@ -236,7 +239,7 @@ async fn session(
         // Dropping the channel sends CHANNEL_CLOSE; the client then disconnects
         // (ends `serv.run`). Give it a moment before tearing down TCP.
         drop(stdio);
-        Timer::after_secs(3).await;
+        Timer::after(CLOSE_GRACE).await;
         Ok(())
     };
 

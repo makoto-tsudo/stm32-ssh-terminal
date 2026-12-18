@@ -1412,6 +1412,7 @@ dependencies = [
  "subtle",
  "sunset",
  "sunset-async",
+ "term-core",
  "zeroize",
 ]
 
@@ -1510,6 +1511,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "term-core"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

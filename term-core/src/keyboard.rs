@@ -2,7 +2,7 @@
 //!
 //! Any keyboard source that yields standard 8-byte boot reports
 //! (`[modifiers, reserved, key0..key5]`) feeds `KeyboardState::report()`:
-//! today the CH9350L UART bridge (src/ch9350.rs), later a USB host driver.
+//! today the CH9350L UART bridge (ch9350.rs), later a USB host driver.
 
 use heapless::Vec;
 
@@ -65,10 +65,10 @@ impl KeyboardState {
                 }
             }
         }
-        if let Some(k) = self.repeat {
-            if !keys.contains(&k) {
-                self.repeat = None;
-            }
+        if let Some(k) = self.repeat
+            && !keys.contains(&k)
+        {
+            self.repeat = None;
         }
         self.prev = keys;
     }

@@ -94,13 +94,7 @@ pub async fn ntp_task(ctx: &'static Ctx) -> ! {
 
 async fn sync_once(ctx: &Ctx) -> Result<(), &'static str> {
     let server = ctx.config.with(|s| s.ntp_server.clone());
-    let addr = match server.parse::<core::net::Ipv4Addr>() {
-        Ok(ip) => IpAddress::Ipv4(ip),
-        Err(_) => match ctx.stack.dns_query(&server, embassy_net::dns::DnsQueryType::A).await {
-            Ok(v) if !v.is_empty() => v[0],
-            _ => return Err("could not resolve the NTP server"),
-        },
-    };
+    let addr = ctx.resolve(&server).await.ok_or("could not resolve the NTP server")?;
     let remote = IpEndpoint::new(addr, sntp::PORT);
 
     let mut rx_meta = [PacketMetadata::EMPTY; 2];
@@ -112,9 +106,7 @@ async fn sync_once(ctx: &Ctx) -> Result<(), &'static str> {
 
     let mut err = "no reply from the NTP server";
     for _ in 0..TRIES {
-        let mut nonce = [0u8; 8];
-        crate::rng::fill(&mut nonce);
-        let nonce = u64::from_le_bytes(nonce);
+        let nonce = u64::from_le_bytes(crate::rng::bytes());
         let t1 = Instant::now().as_micros() as i64;
         if sock.send_to(&sntp::request(nonce), remote).await.is_err() {
             err = "could not send the NTP request";

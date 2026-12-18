@@ -1,0 +1,49 @@
+use term_core::netcfg::{parse, validate_hostname};
+
+fn p(s: &str) -> Result<String, &'static str> {
+    parse(s.split_whitespace()).map(|i| i.to_string())
+}
+
+#[test]
+fn valid_forms() {
+    let full = "192.168.1.50/24 gw 192.168.1.1 dns 8.8.8.8,1.1.1.1";
+    assert_eq!(p(full).as_deref(), Ok(full));
+    assert_eq!(p("10.0.0.5/8").as_deref(), Ok("10.0.0.5/8"));
+    assert_eq!(p("192.168.1.50/255.255.255.0").as_deref(), Ok("192.168.1.50/24"));
+    assert_eq!(
+        p("192.168.1.50/24 dns 8.8.8.8 dns 1.1.1.1").as_deref(),
+        Ok("192.168.1.50/24 dns 8.8.8.8,1.1.1.1")
+    );
+    assert!(p("192.168.1.50/32").is_ok());
+}
+
+#[test]
+fn invalid_forms() {
+    for s in [
+        "192.168.1.50",
+        "192.168.1.256/24",
+        "192.168.1.50/33",
+        "192.168.1.50/0",
+        "192.168.1.50/255.0.255.0",
+        "192.168.1.0/24",
+        "192.168.1.255/24",
+        "192.168.1.50/24 gw 192.168.2.1",
+        "192.168.1.50/24 gw 192.168.1.50",
+        "192.168.1.50/24 dns 1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4",
+        "192.168.1.50/24 foo 1.1.1.1",
+        "192.168.1.50/24 gw",
+        "224.0.0.1/24",
+    ] {
+        assert!(p(s).is_err(), "{s} should be rejected");
+    }
+}
+
+#[test]
+fn hostnames() {
+    for ok in ["h753-ssh", "a", "A1", "x".repeat(32).as_str()] {
+        assert!(validate_hostname(ok).is_ok(), "{ok}");
+    }
+    for bad in ["", "-a", "a-", "a.b", "a_b", "123", "x".repeat(33).as_str(), "日本"] {
+        assert!(validate_hostname(bad).is_err(), "{bad}");
+    }
+}

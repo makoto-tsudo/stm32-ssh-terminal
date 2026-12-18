@@ -1,7 +1,6 @@
 //! UART ports that can be bridged to an SSH session (or the local console).
 
 use core::cell::RefCell;
-use core::fmt;
 
 use embassy_futures::select::{Either, select};
 use embassy_stm32::usart::{self, BufferedUart, DataBits, Parity, StopBits};
@@ -12,70 +11,24 @@ use embassy_time::{Duration, with_timeout};
 use embedded_io_async::{Read, Write};
 use heapless::String;
 
-/// Key that leaves the bridge and returns to the shell: Ctrl-]
-/// (`~.` cannot be used: the OpenSSH client intercepts it).
-pub const ESCAPE: u8 = 0x1d;
-pub const ESCAPE_NAME: &str = "Ctrl-]";
+pub use term_core::serial::{ESCAPE_NAME, LineConfig};
+use term_core::serial::split_escape;
 
+/// Who is using a port (`user@tty`), shown by `uart`.
 pub type Owner = String<24>;
 
-/// Line settings, e.g. 115200 8N1.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct LineConfig {
-    pub baud: u32,
-    pub data_bits: u8, // 7 or 8
-    pub parity: u8,    // b'N', b'E', b'O'
-    pub stop_bits: u8, // 1 or 2
-}
-
-impl LineConfig {
-    pub const DEFAULT: Self = Self { baud: 115_200, data_bits: 8, parity: b'N', stop_bits: 1 };
-
-    /// Parse a frame format such as `8N1`, `7E1`, `8N2` into `self`.
-    pub fn with_format(mut self, s: &str) -> Option<Self> {
-        let b = s.as_bytes();
-        if b.len() != 3 {
-            return None;
-        }
-        self.data_bits = match b[0] {
-            b'7' => 7,
-            b'8' => 8,
-            _ => return None,
-        };
-        self.parity = match b[1].to_ascii_uppercase() {
-            p @ (b'N' | b'E' | b'O') => p,
-            _ => return None,
-        };
-        self.stop_bits = match b[2] {
-            b'1' => 1,
-            b'2' => 2,
-            _ => return None,
-        };
-        // 7 data bits without parity is not supported by the USART word lengths.
-        if self.data_bits == 7 && self.parity == b'N' {
-            return None;
-        }
-        Some(self)
-    }
-
-    pub fn to_usart(self) -> usart::Config {
-        let mut c = usart::Config::default();
-        c.baudrate = self.baud;
-        c.data_bits = if self.data_bits == 7 { DataBits::DataBits7 } else { DataBits::DataBits8 };
-        c.parity = match self.parity {
-            b'E' => Parity::ParityEven,
-            b'O' => Parity::ParityOdd,
-            _ => Parity::ParityNone,
-        };
-        c.stop_bits = if self.stop_bits == 2 { StopBits::STOP2 } else { StopBits::STOP1 };
-        c
-    }
-}
-
-impl fmt::Display for LineConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}{}{}", self.baud, self.data_bits, self.parity as char, self.stop_bits)
-    }
+/// USART peripheral configuration for a line setting.
+pub fn usart_config(line: LineConfig) -> usart::Config {
+    let mut c = usart::Config::default();
+    c.baudrate = line.baud;
+    c.data_bits = if line.data_bits == 7 { DataBits::DataBits7 } else { DataBits::DataBits8 };
+    c.parity = match line.parity {
+        b'E' => Parity::ParityEven,
+        b'O' => Parity::ParityOdd,
+        _ => Parity::ParityNone,
+    };
+    c.stop_bits = if line.stop_bits == 2 { StopBits::STOP2 } else { StopBits::STOP1 };
+    c
 }
 
 pub struct Port {
@@ -128,7 +81,7 @@ impl Port {
             return Err(OpenError::Busy(self.owner().unwrap_or_default()));
         };
         if config != self.config() {
-            uart.set_config(&config.to_usart()).map_err(|_| OpenError::BadConfig)?;
+            uart.set_config(&usart_config(config)).map_err(|_| OpenError::BadConfig)?;
             self.config.lock(|c| *c.borrow_mut() = config);
         }
         let owner = Owner::try_from(who).unwrap_or_default();
@@ -180,11 +133,7 @@ pub async fn bridge<T: Read + Write>(
                 if n == 0 {
                     return Ok(End::Eof);
                 }
-                let data = &from_term[..n];
-                let (data, escaped) = match data.iter().position(|&b| b == ESCAPE) {
-                    Some(pos) => (&data[..pos], true),
-                    None => (data, false),
-                };
+                let (data, escaped) = split_escape(&from_term[..n]);
                 if !data.is_empty() {
                     if uart.write_all(data).await.is_err() {
                         stats.uart_errors += 1;

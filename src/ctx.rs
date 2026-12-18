@@ -1,12 +1,14 @@
 //! Board/application state shared by the SSH sessions and the shell.
 
 use core::cell::RefCell;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use embassy_net::{ConfigV4, DhcpConfig, IpEndpoint, Ipv4Cidr, Stack, StaticConfigV4};
+use embassy_net::dns::DnsQueryType;
+use embassy_net::tcp::TcpSocket;
+use embassy_net::{ConfigV4, DhcpConfig, IpAddress, IpEndpoint, Ipv4Cidr, Stack, StaticConfigV4};
 use embassy_stm32::gpio::{Input, Output};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 use sunset::SignKey;
 
@@ -16,7 +18,15 @@ use crate::netcfg::{HOSTNAME_MAX, StaticIp};
 use crate::uart::Port;
 
 pub const MAX_SESSIONS: usize = 2;
-pub const DEFAULT_HOSTNAME: &str = "h753-ssh";
+
+/// TCP socket buffer size (one Ethernet frame) for SSH connections.
+pub const TCP_BUF: usize = 1600;
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const TCP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Time for a last message to leave before the network or board changes
+/// under it (address change, reboot).
+pub const DRAIN_DELAY: Duration = Duration::from_millis(300);
 
 pub type Hostname = String<HOSTNAME_MAX>;
 
@@ -34,7 +44,18 @@ pub fn set_hostname(name: &str) {
 pub type UserName = String<32>;
 
 /// True while the stack runs with a static address (false = DHCP).
-pub static NET_STATIC: AtomicBool = AtomicBool::new(false);
+static NET_STATIC: AtomicBool = AtomicBool::new(false);
+
+pub fn net_is_static() -> bool {
+    NET_STATIC.load(Ordering::Relaxed)
+}
+
+/// Settings shared by the SSH server and client sockets.
+pub fn tune_tcp(socket: &mut TcpSocket<'_>) {
+    socket.set_nagle_enabled(false);
+    socket.set_keep_alive(Some(TCP_KEEPALIVE));
+    socket.set_timeout(Some(TCP_TIMEOUT));
+}
 
 /// embassy-net IPv4 configuration for a static setting, or DHCP for None.
 pub fn ipv4_config(ip: Option<&StaticIp>) -> ConfigV4 {
@@ -114,4 +135,29 @@ impl Ctx {
     pub fn sessions(&self) -> [Option<SessionInfo>; MAX_SESSIONS] {
         self.sessions.lock(|s| s.borrow().clone())
     }
+
+    /// An IPv4 address literal, or the first A record of a host name.
+    pub async fn resolve(&self, host: &str) -> Option<IpAddress> {
+        if let Ok(ip) = host.parse::<core::net::Ipv4Addr>() {
+            return Some(IpAddress::Ipv4(ip));
+        }
+        match self.stack.dns_query(host, DnsQueryType::A).await {
+            Ok(v) => v.first().copied(),
+            Err(_) => None,
+        }
+    }
+
+    /// Switch IPv4 to a static address, or to DHCP (also restarts DHCP so
+    /// that a changed hostname is announced). Waits `DRAIN_DELAY` first so a
+    /// reply already written to a connection can still leave.
+    pub async fn apply_ipv4(&self, ip: Option<&StaticIp>) {
+        Timer::after(DRAIN_DELAY).await;
+        self.stack.set_config_v4(ipv4_config(ip));
+        set_net_static(ip.is_some());
+    }
+}
+
+/// Record the IPv4 mode chosen at boot.
+pub fn set_net_static(on: bool) {
+    NET_STATIC.store(on, Ordering::Relaxed);
 }

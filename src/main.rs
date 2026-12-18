@@ -12,24 +12,19 @@
 #![no_std]
 #![no_main]
 
-mod ch9350;
 mod client;
 mod clock;
-mod codec;
 mod config;
 mod ctx;
-mod keyboard;
 mod local;
-mod netcfg;
-mod sntp;
 mod ra8875;
-mod vt;
 mod hostkey;
-mod jfont;
 mod rng;
 mod shell;
 mod ssh;
 mod uart;
+
+use term_core::{ch9350, codec, jfont, keyboard, netcfg, sntp, vt};
 
 use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
@@ -149,9 +144,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // Hardware RNG: global source for getrandom (SSH crypto) and the IP stack seed.
     rng::init(Rng::new(p.RNG, Irqs));
-    let mut seed = [0u8; 8];
-    rng::fill(&mut seed);
-    let seed = u64::from_le_bytes(seed);
+    let seed = u64::from_le_bytes(rng::bytes());
 
     // SSH host key and settings (persistent in the last flash sector).
     let mut flash = Flash::new_blocking(p.FLASH);
@@ -197,7 +190,7 @@ async fn main(spawner: Spawner) -> ! {
     if let Some(ip) = &static_ip {
         info!("IPv4: static {}", defmt::Display2Format(ip));
     }
-    ctx::NET_STATIC.store(static_ip.is_some(), core::sync::atomic::Ordering::Relaxed);
+    ctx::set_net_static(static_ip.is_some());
     let mut net_config = embassy_net::Config::default();
     net_config.ipv4 = ctx::ipv4_config(static_ip.as_ref());
 
@@ -216,7 +209,7 @@ async fn main(spawner: Spawner) -> ! {
         U6_TX.init([0; 1024]),
         U6_RX.init([0; 4096]),
         Irqs,
-        line.to_usart(),
+        uart::usart_config(line),
     ));
     static U2_TX: StaticCell<[u8; 1024]> = StaticCell::new();
     static U2_RX: StaticCell<[u8; 4096]> = StaticCell::new();
@@ -227,7 +220,7 @@ async fn main(spawner: Spawner) -> ! {
         U2_TX.init([0; 1024]),
         U2_RX.init([0; 4096]),
         Irqs,
-        line.to_usart(),
+        uart::usart_config(line),
     ));
     static PORTS: StaticCell<[Port; 2]> = StaticCell::new();
     let ports: &'static [Port] = PORTS.init([
@@ -245,7 +238,7 @@ async fn main(spawner: Spawner) -> ! {
         U3_TX.init([0; 1024]),
         U3_RX.init([0; 256]),
         Irqs,
-        line.to_usart(),
+        uart::usart_config(line),
     ));
 
     // Phase 5: RA8875 on SPI1 (Arduino D13/D12/D11, CS=D10, RESET=D9).
@@ -269,7 +262,7 @@ async fn main(spawner: Spawner) -> ! {
         U4_TX.init([0; 64]),
         U4_RX.init([0; 512]),
         Irqs,
-        line.to_usart(),
+        uart::usart_config(line),
     ));
 
     static CTX: StaticCell<Ctx> = StaticCell::new();

@@ -32,6 +32,18 @@ pub fn fill(buf: &mut [u8]) -> bool {
     })
 }
 
+/// `N` random bytes, for keys, salts, nonces and seeds.
+///
+/// Panics if the RNG has not been initialised: that is a start-up ordering
+/// bug, and continuing would silently use predictable (all-zero) values.
+pub fn bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    if !fill(&mut buf) {
+        defmt::panic!("RNG used before rng::init");
+    }
+    buf
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
     // SAFETY: getrandom guarantees `dest` is valid for writes of `len` bytes.

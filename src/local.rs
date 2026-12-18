@@ -27,7 +27,8 @@ use crate::jfont::{self, Font};
 use crate::ctx::Ctx;
 use crate::keyboard::{KeyboardState, Layout, Out};
 use crate::ra8875::{CELL_H, Ra8875, Rgb};
-use crate::vt::{self, COLS, NARROW, ROWS, Vt, WIDE_L, WIDE_R};
+use crate::vt::{self, ROWS, Vt};
+use term_core::render::{self, Op};
 
 /// Japanese 16x16 font embedded by build.rs (empty if fonts/jfont16.bin
 /// was not present at build time).
@@ -52,10 +53,41 @@ const REPEAT_RATE: Duration = Duration::from_millis(33);
 /// Bytes typed on the local keyboard (and terminal replies), read by the shell.
 static INPUT: Pipe<CriticalSectionRawMutex, 256> = Pipe::new();
 
-pub static LCD_OK: AtomicBool = AtomicBool::new(false);
-pub static KBD_REPORTS: AtomicU32 = AtomicU32::new(0);
-pub static KBD_ERRORS: AtomicU32 = AtomicU32::new(0);
+static LCD_OK: AtomicBool = AtomicBool::new(false);
+static KBD_REPORTS: AtomicU32 = AtomicU32::new(0);
+static KBD_ERRORS: AtomicU32 = AtomicU32::new(0);
+static KBD_RESYNCS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_JIS: AtomicBool = AtomicBool::new(true);
+/// DECCKM state of the LCD terminal, copied from `Vt` for the keyboard task.
+static APP_CURSOR: AtomicBool = AtomicBool::new(false);
+
+fn app_cursor() -> bool {
+    APP_CURSOR.load(Ordering::Relaxed)
+}
+
+/// Whether the RA8875 was found at boot.
+pub fn lcd_ok() -> bool {
+    LCD_OK.load(Ordering::Relaxed)
+}
+
+/// Keyboard input counters since boot.
+pub struct KbdStats {
+    /// HID reports received.
+    pub reports: u32,
+    /// Frames with a bad checksum plus UART line errors.
+    pub errors: u32,
+    /// Frame headers from the CH9350L followed by an unknown command or a
+    /// bad length (line noise, or a frame type the parser does not know).
+    pub resyncs: u32,
+}
+
+pub fn kbd_stats() -> KbdStats {
+    KbdStats {
+        reports: KBD_REPORTS.load(Ordering::Relaxed),
+        errors: KBD_ERRORS.load(Ordering::Relaxed),
+        resyncs: KBD_RESYNCS.load(Ordering::Relaxed),
+    }
+}
 
 pub fn layout() -> Layout {
     if LAYOUT_JIS.load(Ordering::Relaxed) { Layout::Jis } else { Layout::Us }
@@ -117,20 +149,16 @@ impl LocalTty {
             }
         }
         // Repaint the old cursor cell (it moved up with any scroll).
-        if let Some((r, c)) = self.cursor_drawn.take() {
-            if let Some(r) = r.checked_sub(if HW_SCROLL { scrolled } else { 0 }) {
-                self.draw_cells(r, c, c + 1, false);
-            }
+        if let Some((r, c)) = self.cursor_drawn.take()
+            && let Some(r) = r.checked_sub(if HW_SCROLL { scrolled } else { 0 })
+        {
+            self.draw_cells(r, c, c + 1, false);
         }
         for row in 0..ROWS {
             let dirty = self.vt.take_dirty(row);
-            let mut bits = self.with_partners(row, dirty);
-            while bits != 0 {
-                let start = bits.trailing_zeros() as usize;
-                let run = (!(bits >> start)).trailing_zeros() as usize;
-                let end = (start + run).min(COLS);
+            let bits = render::with_wide_partners(&self.vt, row, dirty);
+            for (start, end) in render::runs(bits) {
                 self.draw_cells(row, start, end, false);
-                bits &= !(((1u128 << (end - start)) - 1) << start);
             }
         }
         if self.vt.cursor_visible {
@@ -140,69 +168,25 @@ impl LocalTty {
         }
     }
 
-    /// Whether a narrow character is drawn from the RA8875 CGROM.
-    fn cgrom(&self, ch: u16) -> bool {
-        ch < 0x100 && !(LATIN1_FROM_FONT && self.font.narrow(ch).is_some())
-    }
-
-    /// Add the other half of every wide character touched by `bits`.
-    fn with_partners(&self, row: usize, mut bits: u128) -> u128 {
-        let mut scan = bits;
-        while scan != 0 {
-            let c = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            match self.vt.cell(row, c).width {
-                WIDE_L if c + 1 < COLS => bits |= 1 << (c + 1),
-                WIDE_R if c > 0 => bits |= 1 << (c - 1),
-                _ => {}
-            }
-        }
-        bits
-    }
-
     /// Draw cells [from, to) of a logical row: runs of Latin-1 cells with the
     /// same colours through the CGROM, other characters as font glyphs.
     fn draw_cells(&mut self, row: usize, from: usize, to: usize, inverse: bool) {
         let mem_row = ((self.top + row) % ROWS) as u16;
-        // Never start or end in the middle of a wide character.
-        let mut col = if from > 0 && self.vt.cell(row, from).width == WIDE_R { from - 1 } else { from };
-        let to = if to < COLS && to > 0 && self.vt.cell(row, to - 1).width == WIDE_L { to + 1 } else { to };
-        while col < to {
-            let first = self.vt.cell(row, col);
-            let (fg, bg) = if inverse { (first.bg, first.fg) } else { (first.fg, first.bg) };
-            let (fg, bg) = (PALETTE[usize::from(fg & 15)], PALETTE[usize::from(bg & 15)]);
-            if first.width != NARROW {
-                // WIDE_R here only if its left half is missing (should not happen).
-                let glyph = if first.width == WIDE_L {
-                    self.font.glyph(first.ch).unwrap_or(&jfont::TOFU)
-                } else {
-                    &jfont::TOFU
-                };
-                self.lcd.draw_glyph(col as u16, mem_row, fg, bg, glyph);
-                col += 2;
-                continue;
+        let (lcd, font) = (&mut self.lcd, &self.font);
+        // Whether a narrow character is drawn from the RA8875 CGROM.
+        let cgrom = |ch: u16| ch < 0x100 && !(LATIN1_FROM_FONT && font.narrow(ch).is_some());
+        let colour = |i: u8| PALETTE[usize::from(i & 15)];
+        render::plan(&self.vt, row, from, to, inverse, cgrom, |op| match op {
+            Op::Wide { col, ch, fg, bg } => {
+                let glyph = ch.and_then(|ch| font.glyph(ch)).unwrap_or(&jfont::TOFU);
+                lcd.draw_glyph(col as u16, mem_row, colour(fg), colour(bg), glyph);
             }
-            if !self.cgrom(first.ch) {
-                match self.font.narrow_or_similar(first.ch) {
-                    Some(g) => self.lcd.draw_glyph(col as u16, mem_row, fg, bg, g),
-                    None => self.lcd.draw_text(col as u16, mem_row, fg, bg, &[jfont::ascii_approx(first.ch)]),
-                }
-                col += 1;
-                continue;
-            }
-            let mut text = [0u8; COLS];
-            let mut n = 0;
-            while col + n < to {
-                let c = self.vt.cell(row, col + n);
-                if c.width != NARROW || !self.cgrom(c.ch) || c.fg != first.fg || c.bg != first.bg {
-                    break;
-                }
-                text[n] = c.ch as u8;
-                n += 1;
-            }
-            self.lcd.draw_text(col as u16, mem_row, fg, bg, &text[..n]);
-            col += n;
-        }
+            Op::Narrow { col, ch, fg, bg } => match font.narrow_or_similar(ch) {
+                Some(g) => lcd.draw_glyph(col as u16, mem_row, colour(fg), colour(bg), g),
+                None => lcd.draw_text(col as u16, mem_row, colour(fg), colour(bg), &[jfont::ascii_approx(ch)]),
+            },
+            Op::Text { col, text, fg, bg } => lcd.draw_text(col as u16, mem_row, colour(fg), colour(bg), text),
+        });
     }
 }
 
@@ -213,6 +197,7 @@ impl ErrorType for LocalTty {
 impl Write for LocalTty {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Infallible> {
         self.vt.feed(buf);
+        APP_CURSOR.store(self.vt.app_cursor, Ordering::Relaxed);
         if !self.vt.replies.is_empty() {
             let _ = INPUT.try_write(&self.vt.replies);
             self.vt.replies.clear();
@@ -271,13 +256,13 @@ impl KeyboardInput {
     pub fn report(&mut self, r: &[u8; 8]) {
         KBD_REPORTS.fetch_add(1, Ordering::Relaxed);
         let mut out = Out::new();
-        self.state.report(r, layout(), vt::APP_CURSOR.load(Ordering::Relaxed), &mut out);
+        self.state.report(r, layout(), app_cursor(), &mut out);
         let _ = INPUT.try_write(&out);
     }
 
     pub fn repeat(&mut self) {
         let mut out = Out::new();
-        self.state.repeat(layout(), vt::APP_CURSOR.load(Ordering::Relaxed), &mut out);
+        self.state.repeat(layout(), app_cursor(), &mut out);
         let _ = INPUT.try_write(&out);
     }
 
@@ -326,5 +311,6 @@ pub async fn ch9350_task(mut uart: BufferedUart<'static>) -> ! {
             }
         }
         KBD_ERRORS.store(parser.stats.checksum_errors + uart_errors, Ordering::Relaxed);
+        KBD_RESYNCS.store(parser.stats.resyncs, Ordering::Relaxed);
     }
 }

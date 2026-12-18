@@ -1,7 +1,7 @@
 //! VT100 / xterm subset terminal emulator (no_std, hardware independent).
 //!
 //! Keeps a model of the screen (character + colours per cell) with per-row
-//! dirty bitmaps. A renderer (src/local.rs) draws dirty cells and applies
+//! dirty bitmaps. A renderer (render.rs + src/local.rs) draws dirty cells and applies
 //! full-screen scrolls through the display's hardware scroll.
 //!
 //! Narrow characters are stored as BMP code points: Latin-1 is drawn from
@@ -9,9 +9,7 @@
 //! 8x16 font, or as an ASCII approximation when the font lacks them.
 //! Wide (East Asian full-width) characters occupy two cells: a `WIDE_L`
 //! cell holding the code point and a `WIDE_R` continuation cell. The
-//! renderer draws them from a bitmap font (src/jfont.rs).
-
-use core::sync::atomic::{AtomicBool, Ordering};
+//! renderer draws them from a bitmap font (jfont.rs).
 
 use heapless::Vec;
 
@@ -20,9 +18,6 @@ pub const ROWS: usize = 30;
 
 pub const DEFAULT_FG: u8 = 7;
 pub const DEFAULT_BG: u8 = 0;
-
-/// DECCKM (application cursor keys) — read by the keyboard encoder.
-pub static APP_CURSOR: AtomicBool = AtomicBool::new(false);
 
 /// `Cell::width` values.
 pub const NARROW: u8 = 0;
@@ -94,6 +89,8 @@ pub struct Vt {
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
+    /// DECCKM (application cursor keys), for the keyboard encoder.
+    pub app_cursor: bool,
     wrap_pending: bool,
     autowrap: bool,
     origin_mode: bool,
@@ -131,6 +128,7 @@ impl Vt {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
+            app_cursor: false,
             wrap_pending: false,
             autowrap: true,
             origin_mode: false,
@@ -170,7 +168,7 @@ impl Vt {
         self.shift_out = false;
         self.state = State::Ground;
         self.saved = Saved { x: 0, y: 0, pen: Pen::DEFAULT };
-        APP_CURSOR.store(false, Ordering::Relaxed);
+        self.app_cursor = false;
     }
 
     // ------------------------------------------------------------ renderer API
@@ -536,46 +534,15 @@ impl Vt {
     }
 
     fn dispatch_csi(&mut self, f: u8) {
-        if self.private == b'?' {
-            let set = match f {
-                b'h' => true,
-                b'l' => false,
-                _ => return,
-            };
-            for i in 0..self.nparams.max(1) {
-                match self.params[i] {
-                    1 => APP_CURSOR.store(set, Ordering::Relaxed),
-                    6 => {
-                        self.origin_mode = set;
-                        self.goto(0, 0);
-                    }
-                    7 => self.autowrap = set,
-                    25 => self.cursor_visible = set,
-                    47 | 1047 | 1049 => {
-                        // Alternate screen: no second buffer, just clear.
-                        if set && self.params[i] == 1049 {
-                            self.save_cursor();
-                        }
-                        let saved_pen = self.pen;
-                        self.pen = Pen::DEFAULT;
-                        for r in 0..ROWS {
-                            self.erase(r, 0, COLS);
-                        }
-                        self.pen = saved_pen;
-                        if !set && self.params[i] == 1049 {
-                            self.restore_cursor();
-                        }
-                    }
-                    _ => {}
+        match self.private {
+            b'?' => return self.dec_private_mode(f),
+            b'>' => {
+                if f == b'c' {
+                    let _ = self.replies.extend_from_slice(b"\x1b[>0;0;0c");
                 }
+                return;
             }
-            return;
-        }
-        if self.private == b'>' {
-            if f == b'c' {
-                let _ = self.replies.extend_from_slice(b"\x1b[>0;0;0c");
-            }
-            return;
+            _ => {}
         }
 
         let n = self.param(0, 1);
@@ -598,71 +565,14 @@ impl Vt {
                 let (row, col) = (self.param(0, 1), self.param(1, 1));
                 self.goto(col - 1, row - 1);
             }
-            b'J' => {
-                let (x, y) = (self.cursor_x, self.cursor_y);
-                match self.param(0, 0) {
-                    0 => {
-                        self.erase(y, x, COLS);
-                        for r in y + 1..ROWS {
-                            self.erase(r, 0, COLS);
-                        }
-                    }
-                    1 => {
-                        for r in 0..y {
-                            self.erase(r, 0, COLS);
-                        }
-                        self.erase(y, 0, x + 1);
-                    }
-                    _ => {
-                        for r in 0..ROWS {
-                            self.erase(r, 0, COLS);
-                        }
-                    }
-                }
-            }
-            b'K' => {
-                let (x, y) = (self.cursor_x, self.cursor_y);
-                match self.param(0, 0) {
-                    0 => self.erase(y, x, COLS),
-                    1 => self.erase(y, 0, x + 1),
-                    _ => self.erase(y, 0, COLS),
-                }
-            }
-            b'L' | b'M' => {
-                if self.cursor_y >= self.top && self.cursor_y <= self.bottom {
-                    let saved_top = self.top;
-                    self.top = self.cursor_y;
-                    if f == b'L' {
-                        self.scroll_down(n);
-                    } else {
-                        self.scroll_up(n);
-                    }
-                    self.top = saved_top;
-                    self.cursor_x = 0;
-                }
-            }
+            b'J' => self.erase_display(self.param(0, 0)),
+            b'K' => self.erase_line(self.param(0, 0)),
+            b'L' => self.lines_at_cursor(n, true),
+            b'M' => self.lines_at_cursor(n, false),
             b'S' => self.scroll_up(n),
             b'T' => self.scroll_down(n),
-            b'P' => {
-                let (x, y) = (self.cursor_x, self.cursor_y);
-                let n = n.min(COLS - x);
-                let blank = self.blank();
-                for c in x..COLS {
-                    let cell = if c + n < COLS { self.cells[y][c + n] } else { blank };
-                    self.set_cell(y, c, cell);
-                }
-                self.fix_wide(y, x.saturating_sub(1), COLS);
-            }
-            b'@' => {
-                let (x, y) = (self.cursor_x, self.cursor_y);
-                let n = n.min(COLS - x);
-                let blank = self.blank();
-                for c in (x..COLS).rev() {
-                    let cell = if c >= x + n { self.cells[y][c - n] } else { blank };
-                    self.set_cell(y, c, cell);
-                }
-                self.fix_wide(y, x.saturating_sub(1), COLS);
-            }
+            b'P' => self.shift_chars(n, false),
+            b'@' => self.shift_chars(n, true),
             b'X' => {
                 let (x, y) = (self.cursor_x, self.cursor_y);
                 self.erase(y, x, x + n);
@@ -679,19 +589,125 @@ impl Vt {
             }
             b's' => self.save_cursor(),
             b'u' => self.restore_cursor(),
-            b'n' => match self.param(0, 0) {
-                5 => {
-                    let _ = self.replies.extend_from_slice(b"\x1b[0n");
-                }
-                6 => {
-                    let mut buf = [0u8; 16];
-                    let len = fmt_cpr(&mut buf, self.rel_row() + 1, self.cursor_x + 1);
-                    let _ = self.replies.extend_from_slice(&buf[..len]);
-                }
-                _ => {}
-            },
+            b'n' => self.device_status(self.param(0, 0)),
             b'c' => {
                 let _ = self.replies.extend_from_slice(b"\x1b[?1;2c");
+            }
+            _ => {}
+        }
+    }
+
+    /// `CSI ? Pm h` / `CSI ? Pm l` (DECSET / DECRST).
+    fn dec_private_mode(&mut self, f: u8) {
+        let set = match f {
+            b'h' => true,
+            b'l' => false,
+            _ => return,
+        };
+        for i in 0..self.nparams.max(1) {
+            match self.params[i] {
+                1 => self.app_cursor = set,
+                6 => {
+                    self.origin_mode = set;
+                    self.goto(0, 0);
+                }
+                7 => self.autowrap = set,
+                25 => self.cursor_visible = set,
+                mode @ (47 | 1047 | 1049) => {
+                    // Alternate screen: no second buffer, just clear.
+                    if set && mode == 1049 {
+                        self.save_cursor();
+                    }
+                    let saved_pen = self.pen;
+                    self.pen = Pen::DEFAULT;
+                    self.erase_rows(0..ROWS);
+                    self.pen = saved_pen;
+                    if !set && mode == 1049 {
+                        self.restore_cursor();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn erase_rows(&mut self, rows: core::ops::Range<usize>) {
+        for r in rows {
+            self.erase(r, 0, COLS);
+        }
+    }
+
+    /// ED: 0 = cursor to end, 1 = start to cursor, 2/3 = whole screen.
+    fn erase_display(&mut self, mode: usize) {
+        let (x, y) = (self.cursor_x, self.cursor_y);
+        match mode {
+            0 => {
+                self.erase(y, x, COLS);
+                self.erase_rows(y + 1..ROWS);
+            }
+            1 => {
+                self.erase_rows(0..y);
+                self.erase(y, 0, x + 1);
+            }
+            _ => self.erase_rows(0..ROWS),
+        }
+    }
+
+    /// EL: 0 = cursor to end, 1 = start to cursor, 2 = whole line.
+    fn erase_line(&mut self, mode: usize) {
+        let (x, y) = (self.cursor_x, self.cursor_y);
+        match mode {
+            0 => self.erase(y, x, COLS),
+            1 => self.erase(y, 0, x + 1),
+            _ => self.erase(y, 0, COLS),
+        }
+    }
+
+    /// IL (`insert`) / DL: scroll the region below the cursor line.
+    fn lines_at_cursor(&mut self, n: usize, insert: bool) {
+        if self.cursor_y < self.top || self.cursor_y > self.bottom {
+            return;
+        }
+        let saved_top = self.top;
+        self.top = self.cursor_y;
+        if insert {
+            self.scroll_down(n);
+        } else {
+            self.scroll_up(n);
+        }
+        self.top = saved_top;
+        self.cursor_x = 0;
+    }
+
+    /// ICH (`insert`) / DCH: shift the rest of the line right / left by `n`.
+    fn shift_chars(&mut self, n: usize, insert: bool) {
+        let (x, y) = (self.cursor_x, self.cursor_y);
+        let n = n.min(COLS - x);
+        let blank = self.blank();
+        if insert {
+            for c in (x..COLS).rev() {
+                let cell = if c >= x + n { self.cells[y][c - n] } else { blank };
+                self.set_cell(y, c, cell);
+            }
+        } else {
+            for c in x..COLS {
+                let cell = if c + n < COLS { self.cells[y][c + n] } else { blank };
+                self.set_cell(y, c, cell);
+            }
+        }
+        self.fix_wide(y, x.saturating_sub(1), COLS);
+    }
+
+    /// DSR: 5 = status, 6 = cursor position report.
+    fn device_status(&mut self, what: usize) {
+        match what {
+            5 => {
+                let _ = self.replies.extend_from_slice(b"\x1b[0n");
+            }
+            6 => {
+                let mut buf = [0u8; 16];
+                let len = fmt_cpr(&mut buf, self.rel_row() + 1, self.cursor_x + 1);
+                let _ = self.replies.extend_from_slice(&buf[..len]);
             }
             _ => {}
         }

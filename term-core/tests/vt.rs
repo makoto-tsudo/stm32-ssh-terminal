@@ -1,0 +1,237 @@
+use term_core::vt::{self, Vt, COLS, NARROW, WIDE_L, WIDE_R};
+
+fn row(v: &Vt, r: usize) -> String {
+    (0..COLS)
+        .filter(|&c| v.cell(r, c).width != WIDE_R)
+        .map(|c| char::from_u32(v.cell(r, c).ch as u32).unwrap())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn text_and_newline() {
+    let mut v = Vt::new();
+    v.feed(b"hello\r\nworld");
+    assert_eq!(row(&v, 0), "hello");
+    assert_eq!(row(&v, 1), "world");
+    assert_eq!((v.cursor_x, v.cursor_y), (5, 1));
+}
+
+#[test]
+fn scroll_counts_lines() {
+    let mut v = Vt::new();
+    v.feed(b"hello\r\nworld");
+    v.take_scrolled();
+    for i in 0..35 {
+        v.feed(format!("\r\nline{i}").as_bytes());
+    }
+    assert_eq!(v.take_scrolled(), 7);
+    assert_eq!(row(&v, 29), "line34");
+    assert_eq!(row(&v, 0), "line5");
+}
+
+#[test]
+fn cursor_position_report() {
+    let mut v = Vt::new();
+    v.feed(b"junk\x1b[2J\x1b[5;10H\x1b[6n");
+    assert_eq!(&v.replies[..], b"\x1b[5;10R");
+    assert!(row(&v, 0).is_empty());
+}
+
+#[test]
+fn sgr_bright_red() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[5;10H\x1b[1;31mR\x1b[0m");
+    let c = v.cell(4, 9);
+    assert_eq!((c.ch, c.fg, c.bg), (b'R' as u16, 9, vt::DEFAULT_BG));
+}
+
+#[test]
+fn autowrap() {
+    let mut v = Vt::new();
+    v.feed(&[b'x'; COLS + 1]);
+    assert_eq!(row(&v, 1), "x");
+    assert_eq!(v.cell(0, COLS - 1).ch, b'x' as u16);
+}
+
+#[test]
+fn utf8_and_wide() {
+    let mut v = Vt::new();
+    v.feed("é€あ".as_bytes());
+    assert_eq!(v.cell(0, 0).ch, 0xE9);
+    assert_eq!(v.cell(0, 1).ch, 0x20AC);
+    assert_eq!((v.cell(0, 2).ch, v.cell(0, 2).width), (0x3042, WIDE_L));
+    assert_eq!(v.cell(0, 3).width, WIDE_R);
+    assert_eq!(v.cursor_x, 4);
+}
+
+#[test]
+fn overwrite_half_of_wide_char() {
+    let mut v = Vt::new();
+    v.feed("あい".as_bytes());
+    v.feed(b"\x1b[1;2Hx");
+    assert_eq!(v.cell(0, 0).width, NARROW);
+    assert_eq!(v.cell(0, 1).ch, b'x' as u16);
+    assert_eq!(v.cell(0, 2).width, WIDE_L);
+}
+
+#[test]
+fn wide_char_wraps_at_last_column() {
+    let mut v = Vt::new();
+    v.feed(&[b'.'; COLS - 1]);
+    v.feed("あ".as_bytes());
+    assert_eq!(v.cell(1, 0).ch, 0x3042);
+    assert_eq!(v.cell(1, 0).width, WIDE_L);
+}
+
+#[test]
+fn combining_dakuten_composes() {
+    let mut v = Vt::new();
+    v.feed("か\u{3099}".as_bytes());
+    assert_eq!(v.cell(0, 0).ch, 0x304C); // が
+    assert_eq!(v.cursor_x, 2);
+}
+
+#[test]
+fn zero_width_skipped() {
+    let mut v = Vt::new();
+    v.feed("a\u{200B}b".as_bytes());
+    assert_eq!(row(&v, 0), "ab");
+}
+
+#[test]
+fn decckm_sets_field_and_reset_clears() {
+    let mut v = Vt::new();
+    assert!(!v.app_cursor);
+    v.feed(b"\x1b[?1h");
+    assert!(v.app_cursor);
+    v.feed(b"\x1b[?1l");
+    assert!(!v.app_cursor);
+    v.feed(b"\x1b[?1h\x1bc");
+    assert!(!v.app_cursor);
+}
+
+#[test]
+fn scroll_region() {
+    let mut v = Vt::new();
+    v.feed(b"A\r\nB\r\nC\r\nD\r\nE");
+    v.take_scrolled();
+    v.feed(b"\x1b[2;4r\x1b[4;1H\nZ");
+    let rows: Vec<_> = (0..5).map(|r| row(&v, r)).collect();
+    assert_eq!(rows, ["A", "C", "D", "Z", "E"]);
+    assert_eq!(v.take_scrolled(), 0);
+}
+
+#[test]
+fn delete_lines() {
+    let mut v = Vt::new();
+    v.feed(b"A\r\nB\r\nC\r\nD");
+    v.feed(b"\x1b[1;1H\x1b[2M");
+    assert_eq!(row(&v, 0), "C");
+    assert_eq!(row(&v, 1), "D");
+    assert_eq!(row(&v, 2), "");
+}
+
+#[test]
+fn insert_lines() {
+    let mut v = Vt::new();
+    v.feed(b"A\r\nB\r\nC");
+    v.feed(b"\x1b[2;1H\x1b[L");
+    let rows: Vec<_> = (0..4).map(|r| row(&v, r)).collect();
+    assert_eq!(rows, ["A", "", "B", "C"]);
+}
+
+#[test]
+fn erase_in_display_variants() {
+    let mut v = Vt::new();
+    v.feed(b"111\r\n222\r\n333");
+    v.feed(b"\x1b[2;2H\x1b[J");
+    assert_eq!([row(&v, 0), row(&v, 1), row(&v, 2)], ["111", "2", ""]);
+    let mut v = Vt::new();
+    v.feed(b"111\r\n222\r\n333");
+    v.feed(b"\x1b[2;2H\x1b[1J");
+    assert_eq!([row(&v, 0), row(&v, 1), row(&v, 2)], ["", "  2", "333"]);
+}
+
+#[test]
+fn erase_in_line_variants() {
+    let mut v = Vt::new();
+    v.feed(b"abcdef\x1b[1;3H\x1b[K");
+    assert_eq!(row(&v, 0), "ab");
+    v.feed(b"\r\nabcdef\x1b[2;3H\x1b[1K");
+    assert_eq!(row(&v, 1), "   def");
+    v.feed(b"\x1b[2K");
+    assert_eq!(row(&v, 1), "");
+}
+
+#[test]
+fn insert_and_delete_chars() {
+    let mut v = Vt::new();
+    v.feed(b"abcdef\x1b[1;2H\x1b[2P");
+    assert_eq!(row(&v, 0), "adef");
+    v.feed(b"\x1b[1;2H\x1b[2@");
+    assert_eq!(row(&v, 0), "a  def");
+    v.feed(b"\x1b[1;1H\x1b[3X");
+    assert_eq!(row(&v, 0), "   def");
+}
+
+#[test]
+fn delete_char_splitting_wide_is_repaired() {
+    let mut v = Vt::new();
+    v.feed("aあb".as_bytes());
+    v.feed(b"\x1b[1;2H\x1b[P"); // removes the left half of あ
+    assert_ne!(v.cell(0, 1).width, WIDE_R);
+}
+
+#[test]
+fn dec_line_drawing() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b(0qx\x1b(B");
+    assert_eq!(v.cell(0, 0).ch, 0x2500);
+    assert_eq!(v.cell(0, 1).ch, 0x2502);
+}
+
+#[test]
+fn save_restore_cursor() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[3;4H\x1b7\x1b[10;10H\x1b8X");
+    assert_eq!(v.cell(2, 3).ch, b'X' as u16);
+}
+
+#[test]
+fn dirty_bits_after_take() {
+    let mut v = Vt::new();
+    for r in 0..vt::ROWS {
+        v.take_dirty(r);
+    }
+    v.feed(b"\x1b[2;3Hab");
+    assert_eq!(v.take_dirty(1), 0b1100);
+    assert_eq!(v.take_dirty(0), 0);
+    assert_eq!(v.take_dirty(1), 0);
+}
+
+#[test]
+fn device_replies() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[5n\x1b[c\x1b[>c");
+    assert_eq!(&v.replies[..], b"\x1b[0n\x1b[?1;2c\x1b[>0;0;0c");
+}
+
+#[test]
+fn alternate_screen_clears_and_restores_cursor() {
+    let mut v = Vt::new();
+    v.feed(b"text\x1b[3;7H\x1b[?1049h");
+    assert_eq!(row(&v, 0), "");
+    v.feed(b"\x1b[10;10H\x1b[?1049l");
+    assert_eq!((v.cursor_x, v.cursor_y), (6, 2));
+}
+
+#[test]
+fn cursor_visibility_and_origin_mode() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[?25l");
+    assert!(!v.cursor_visible);
+    v.feed(b"\x1b[?25h\x1b[5;10r\x1b[?6h\x1b[2;3H");
+    assert_eq!((v.cursor_x, v.cursor_y), (2, 5));
+}

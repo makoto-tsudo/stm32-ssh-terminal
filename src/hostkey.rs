@@ -1,7 +1,9 @@
 //! Persistent SSH host key (ed25519) stored in the last flash sector.
 //!
 //! Layout: bank 2, sector 7 (0x081E_0000, 128 KiB) is reserved for
-//! configuration (see memory.x). Phase 2 stores only the host key record:
+//! configuration (see memory.x). The host key record is at the start; the
+//! settings record (src/config.rs) follows at +0x400 and is kept when the
+//! host key is rewritten.
 //!
 //! | off | len | field                                  |
 //! |-----|-----|----------------------------------------|
@@ -18,15 +20,17 @@ use embassy_stm32::flash::{Blocking, Flash};
 use heapless::String;
 use sha2::{Digest, Sha256};
 use sunset::SignKey;
+use term_core::settings::{RECORD_MAX, programmed_len};
 use zeroize::Zeroize;
 
 /// Offset of the config sector from the start of flash (0x0800_0000).
 pub const CONFIG_OFFSET: u32 = 0x1E_0000;
-const CONFIG_SECTOR_SIZE: u32 = 128 * 1024;
+const CONFIG_SECTOR_SIZE: u32 = term_core::settings::SECTOR_SIZE;
+const SETTINGS_OFFSET: u32 = CONFIG_OFFSET + term_core::settings::SETTINGS_OFFSET;
 
 const MAGIC: [u8; 4] = *b"SSHK";
 const VERSION: u32 = 1;
-const RECORD_LEN: usize = 64;
+const RECORD_LEN: usize = term_core::settings::HOSTKEY_RECORD_LEN;
 
 pub type Fingerprint = String<64>;
 
@@ -53,10 +57,7 @@ pub fn load_or_create(flash: &mut Flash<'_, Blocking>) -> HostKey {
         }
         None => {
             info!("no valid host key in flash, generating a new one");
-            let mut seed = [0u8; 32];
-            if !crate::rng::fill(&mut seed) {
-                defmt::panic!("RNG not initialised");
-            }
+            let seed: [u8; 32] = crate::rng::bytes();
             match store(flash, &seed) {
                 Ok(()) => info!("host key stored to flash"),
                 Err(e) => warn!("could not store host key ({:?}); it will change on reboot", e),
@@ -104,9 +105,21 @@ fn store(flash: &mut Flash<'_, Blocking>, seed: &[u8; 32]) -> Result<(), embassy
     rec[8..40].copy_from_slice(seed);
     rec[40..48].copy_from_slice(&checksum(seed));
 
-    flash.blocking_erase(CONFIG_OFFSET, CONFIG_OFFSET + CONFIG_SECTOR_SIZE)?;
-    let r = flash.blocking_write(CONFIG_OFFSET, &rec);
+    // Keep the settings record across the sector erase (a corrupt host key
+    // record must not take valid settings with it).
+    let mut settings = [0xFFu8; RECORD_MAX];
+    let r = (|| {
+        flash.blocking_read(SETTINGS_OFFSET, &mut settings)?;
+        flash.blocking_erase(CONFIG_OFFSET, CONFIG_OFFSET + CONFIG_SECTOR_SIZE)?;
+        flash.blocking_write(CONFIG_OFFSET, &rec)?;
+        let keep = programmed_len(&settings);
+        if keep > 0 {
+            flash.blocking_write(SETTINGS_OFFSET, &settings[..keep])?;
+        }
+        Ok(())
+    })();
     rec.zeroize();
+    settings.zeroize();
     r?;
 
     // Verify by reading back.

@@ -22,7 +22,7 @@ the terminal draws those over two 8x16 cells. Ambiguous-width characters
 
 JIS codes are mapped with both the EUC-JP and the CP932 (Windows) tables,
 so e.g. WAVE DASH U+301C and FULLWIDTH TILDE U+FF5E share one glyph.
-Format: see src/jfont.rs.
+Format: see term-core/src/jfont.rs.
 """
 
 import argparse
