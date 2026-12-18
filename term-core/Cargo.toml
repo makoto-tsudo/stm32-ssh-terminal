@@ -1,12 +1,13 @@
 [package]
 name = "term-core"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Hardware-independent parts of the STM32 SSH terminal (host-testable)"
 
 [dependencies]
-heapless = { version = "0.9", default-features = false }
-sha2 = { version = "0.11", default-features = false }
-subtle = { version = "2.6", default-features = false }
-zeroize = { version = "1", default-features = false }
+heapless.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true

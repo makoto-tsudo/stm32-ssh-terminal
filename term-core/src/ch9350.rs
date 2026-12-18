@@ -68,7 +68,7 @@ impl Parser {
     }
 
     fn resync(&mut self, b: u8) {
-        self.stats.resyncs += 1;
+        self.stats.resyncs = self.stats.resyncs.wrapping_add(1);
         self.st = if b == 0x57 { St::Hdr1 } else { St::Hdr0 };
     }
 
@@ -125,14 +125,14 @@ impl Parser {
         let body = &self.body[..self.len];
         match cmd {
             0x01 => {
-                self.stats.reports += 1;
+                self.stats.reports = self.stats.reports.wrapping_add(1);
                 body.try_into().ok()
             }
             0x81 => {
                 // port, len_lo, len_hi, then descriptor + PID(2) + CHK(1)
                 let n = usize::from(body[1]) | (usize::from(body[2]) << 8);
                 if n > DESC_MAX {
-                    self.stats.resyncs += 1;
+                    self.stats.resyncs = self.stats.resyncs.wrapping_add(1);
                     self.st = St::Hdr0;
                 } else {
                     self.st = St::Skip(n + 3);
@@ -146,7 +146,7 @@ impl Parser {
                 let sum = body[body.len() - 1];
                 let calc = report.iter().fold(ctr, |a, &x| a.wrapping_add(x));
                 if calc != sum {
-                    self.stats.checksum_errors += 1;
+                    self.stats.checksum_errors = self.stats.checksum_errors.wrapping_add(1);
                     return None;
                 }
                 if (ser >> 4) & 3 != 1 {
@@ -157,7 +157,7 @@ impl Parser {
                     9 => &report[1..], // leading report ID
                     _ => return None,
                 };
-                self.stats.reports += 1;
+                self.stats.reports = self.stats.reports.wrapping_add(1);
                 report.try_into().ok()
             }
             _ => None,

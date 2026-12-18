@@ -188,8 +188,10 @@ impl<U: Write> Write for Paced<U> {
 /// errors in its interrupt handler.)
 #[derive(Default)]
 pub struct Stats {
-    pub to_uart: u32,
-    pub from_uart: u32,
+    // u64: a long bridge at a high baud rate passes 4 GiB (overflow checks
+    // are on in release builds too).
+    pub to_uart: u64,
+    pub from_uart: u64,
 }
 
 pub enum End {
@@ -272,7 +274,7 @@ pub async fn bridge<T: Read + Write>(
                         *b &= mask;
                     }
                     term.write_all(&from_uart[..n]).await?;
-                    stats.from_uart += n as u32;
+                    stats.from_uart += n as u64;
                 }
             }
             Either3::Third(r) => {
@@ -280,7 +282,7 @@ pub async fn bridge<T: Read + Write>(
                     for _ in 0..n {
                         queue.pop_front();
                     }
-                    stats.to_uart += n as u32;
+                    stats.to_uart += n as u64;
                 }
             }
         }
@@ -296,7 +298,7 @@ pub async fn bridge<T: Read + Write>(
                     for _ in 0..n {
                         queue.pop_front();
                     }
-                    stats.to_uart += n as u32;
+                    stats.to_uart += n as u64;
                 }
                 Err(_) => break,
             }

@@ -60,7 +60,14 @@ static INPUT: Pipe<CriticalSectionRawMutex, 256> = Pipe::new();
 /// can write between the check and the write.)
 fn push_input(bytes: &[u8]) {
     if INPUT.free_capacity() >= bytes.len() {
-        let _ = INPUT.try_write_all(bytes);
+        // At most two pieces: the end of the ring, then its start.
+        let mut rest = bytes;
+        while let Ok(n) = INPUT.try_write(rest) {
+            rest = &rest[n..];
+            if rest.is_empty() || n == 0 {
+                break;
+            }
+        }
     }
 }
 

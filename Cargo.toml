@@ -1,15 +1,28 @@
 [package]
 name = "stm32-ssh-terminal"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 [workspace]
 members = ["term-core"]
 
+[workspace.package]
+edition = "2024"
+# let chains (`if let ... && let ...`)
+rust-version = "1.88"
+
+# Shared with term-core, so both use the same versions.
+[workspace.dependencies]
+heapless = { version = "0.9", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1", default-features = false }
+
 [dependencies]
 term-core = { path = "term-core" }
-embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32h753zi", "time-driver-tim2", "exti", "unstable-pac"] }
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32h753zi", "time-driver-tim2", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 # 1 MHz divides the 200 MHz timer clock exactly (32.768 kHz ran ~85 ppm fast).
 embassy-time = { version = "0.5.2", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-1_000_000"] }
@@ -17,7 +30,8 @@ embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "udp", "dns", "dh
 # Only to raise smoltcp's DNS server limit (default 1: every server after
 # the first, static or from DHCP, was dropped). 3 = embassy-net's maximum.
 smoltcp = { version = "0.13.1", default-features = false, features = ["dns-max-server-count-3"] }
-embassy-sync = { version = "0.9.0", features = ["defmt"] }
+# Same version as embassy-stm32 / embassy-net / sunset-async use (one copy).
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
 embassy-futures = "0.1.2"
 
 defmt = "1.0.1"
@@ -27,15 +41,16 @@ panic-probe = { version = "1.0.0", features = ["print-defmt"] }
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
 embedded-io-async = "0.7.0"
-heapless = { version = "0.9", default-features = false }
+heapless.workspace = true
 static_cell = "2"
 sunset = "0.6"
 sunset-async = "0.6"
 getrandom = "0.4"
-ed25519-dalek = { version = "3.0", default-features = false }
-sha2 = { version = "0.11", default-features = false }
-zeroize = { version = "1", default-features = false }
-subtle = { version = "2.6", default-features = false }
+# zeroize: wipe host / client key seeds when dropped (not left to sunset).
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
+sha2.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
 
 [profile.dev]
 codegen-units = 1
@@ -52,4 +67,5 @@ debug-assertions = false
 incremental = false
 lto = "fat"
 opt-level = "s"
-overflow-checks = false
+# Network-facing device: stop on integer overflow rather than wrap silently.
+overflow-checks = true
