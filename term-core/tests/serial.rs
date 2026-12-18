@@ -13,7 +13,9 @@ fn formats() {
     assert_eq!(d.to_string(), "115200 8N1");
     assert_eq!(d.with_format("7e1").unwrap().to_string(), "115200 7E1");
     assert_eq!(d.with_format("8N2").unwrap().stop_bits, 2);
-    for bad in ["7N1", "9N1", "8X1", "8N3", "8N", "8N11"] {
+    // The H7 USART has a 7-bit word length, so 7N1 works too.
+    assert_eq!(d.with_format("7N1").unwrap().to_string(), "115200 7N1");
+    for bad in ["9N1", "8X1", "8N3", "8N", "8N11"] {
         assert!(d.with_format(bad).is_none(), "{bad}");
     }
 }

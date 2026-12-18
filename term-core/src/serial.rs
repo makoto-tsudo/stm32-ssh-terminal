@@ -60,10 +60,6 @@ impl LineConfig {
             b'2' => 2,
             _ => return None,
         };
-        // 7 data bits without parity is not supported by the USART word lengths.
-        if self.data_bits == 7 && self.parity == b'N' {
-            return None;
-        }
         Some(self)
     }
 

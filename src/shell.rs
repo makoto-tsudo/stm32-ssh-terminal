@@ -455,7 +455,7 @@ Commands:
   who               active SSH sessions
   whoami            current user
   uart              list UART ports
-  bridge <port> [baud] [8N1|8E1|8O1|7E1|7O1|8N2]
+  bridge <port> [baud] [8N1|8E1|8O1|8N2|7N1|7E1|7O1]
                     connect this terminal to a UART (Ctrl-] returns)
   ssh [-p port] [user@]host [cmd]
                     connect to another SSH server (Ctrl-] disconnects)

@@ -58,7 +58,7 @@ pub(super) async fn cmd_bridge<'a, T: Read + Write>(
     mut args: impl Iterator<Item = &'a str>,
 ) -> Result<Flow, T::Error> {
     let Some(name) = args.next() else {
-        out!(t, "usage: bridge <port> [baud] [8N1|8E1|8O1|7E1|7O1|8N2]   (see 'uart')\n");
+        out!(t, "usage: bridge <port> [baud] [8N1|8E1|8O1|8N2|7N1|7E1|7O1]   (see 'uart')\n");
         return Ok(Flow::Continue);
     };
     let Some(port) = ctx.port(name) else {
