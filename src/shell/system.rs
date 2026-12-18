@@ -79,7 +79,7 @@ pub(super) async fn cmd_bridge<'a, T: Read + Write>(
 
     let mut owner = Owner::new();
     let _ = write!(owner, "{}@{}", who.user, who.tty);
-    let mut guard = match port.open(&owner, cfg) {
+    let mut guard = match port.open(&owner, cfg).await {
         Ok(g) => g,
         Err(OpenError::Busy(o)) => {
             out!(t, "bridge: {} is busy (used by {})\n", port.name, o.as_str());

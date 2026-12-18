@@ -30,18 +30,28 @@ pub fn base64_encode<const N: usize>(data: &[u8], pad: bool, out: &mut String<N>
 }
 
 /// Decode standard base64 (padding optional). Returns the decoded length.
+/// Strict: no characters after the padding, no impossible lengths, no
+/// stray bits in the last character.
 pub fn base64_decode(s: &str, out: &mut [u8]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let data_len = bytes.iter().position(|&c| c == b'=').unwrap_or(bytes.len());
+    let pad = &bytes[data_len..];
+    if pad.len() > 2 || pad.iter().any(|&c| c != b'=') || data_len % 4 == 1 {
+        return None;
+    }
+    if !pad.is_empty() && !(data_len + pad.len()).is_multiple_of(4) {
+        return None;
+    }
     let mut acc = 0u32;
     let mut bits = 0u32;
     let mut len = 0;
-    for &c in s.as_bytes() {
+    for &c in &bytes[..data_len] {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' => break,
             _ => return None,
         };
         acc = (acc << 6) | u32::from(v);
@@ -51,6 +61,10 @@ pub fn base64_decode(s: &str, out: &mut [u8]) -> Option<usize> {
             *out.get_mut(len)? = (acc >> bits) as u8;
             len += 1;
         }
+    }
+    // Leftover bits of the last character must be zero (canonical form).
+    if acc & ((1 << bits) - 1) != 0 {
+        return None;
     }
     Some(len)
 }
@@ -79,10 +93,12 @@ pub fn openssh_pubkey_line(key: &[u8; 32], comment: &str) -> String<160> {
 /// Parse an authorized_keys style line: `ssh-ed25519 <base64> [comment]`.
 /// Returns the raw 32-byte key and the comment.
 pub fn parse_openssh_pubkey(line: &str) -> Result<([u8; 32], &str), &'static str> {
-    let mut parts = line.trim().splitn(3, ' ');
-    let alg = parts.next().unwrap_or("");
-    let b64 = parts.next().ok_or("missing key data")?;
-    let comment = parts.next().unwrap_or("").trim();
+    // Fields are separated by any run of spaces or tabs (as pasted).
+    let line = line.trim();
+    let (alg, rest) = line.split_once([' ', '\t']).ok_or("missing key data")?;
+    let rest = rest.trim_start();
+    let (b64, comment) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
+    let comment = comment.trim();
     if alg != "ssh-ed25519" {
         return Err("only ssh-ed25519 keys are supported");
     }

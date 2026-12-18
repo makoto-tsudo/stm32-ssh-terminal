@@ -202,8 +202,13 @@ fn view_on_emulated_terminal() {
 
 #[test]
 fn cursor_position_report_is_found() {
-    let (r, col) = find_cpr(b"ab\x1b[24;132Rcd").unwrap();
+    let any = |_| true;
+    let (r, col) = find_cpr(b"ab\x1b[24;132Rcd", any).unwrap();
     assert_eq!((r, col), (2..11, 132));
-    assert_eq!(find_cpr(b"\x1b[A\x1b[5;R"), None);
-    assert_eq!(find_cpr(b"\x1b[1;80"), None); // incomplete
+    assert_eq!(find_cpr(b"\x1b[A\x1b[5;R", any), None);
+    assert_eq!(find_cpr(b"\x1b[1;80", any), None); // incomplete
+    // Shift+F3 before the real report is skipped, not taken.
+    let wide = |c| c >= 20;
+    let (r, col) = find_cpr(b"\x1b[1;2R\x1b[3;120R", wide).unwrap();
+    assert_eq!((r, col), (6..14, 120));
 }

@@ -28,8 +28,7 @@ use crate::shell::{Term, read_line};
 
 const MAX_PASSWORD_PROMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Size requested for the remote pty.
-const PTY_COLS: u32 = 80;
+/// Rows requested for the remote pty (the width is the local terminal's).
 const PTY_ROWS: u32 = 24;
 const PTY_TERM: &str = "xterm-256color";
 
@@ -109,6 +108,7 @@ async fn session<T: Read + Write>(
 
     // The terminal is used by the event loop (host key / password prompts)
     // until the session opens, then exclusively by the data pump.
+    let cols = u32::try_from(t.cols()).unwrap_or(80);
     let term: SharedTerm<'_, '_, T> = Mutex::new(t);
     let launch = Channel::<NoopRawMutex, ChanInOut<'_>, 1>::new();
     let note = Cell::new(Note::None);
@@ -177,7 +177,7 @@ async fn session<T: Read + Write>(
                     io = Some(cli.open_session_pty().await?);
                 }
                 CliEvent::SessionOpened(mut opener) => {
-                    opener.pty(pty_request())?;
+                    opener.pty(pty_request(cols))?;
                     if target.command.is_empty() { opener.shell() } else { opener.exec(target.command.as_str()) }?;
                     if let Some(io) = io.take() {
                         session_open.set(true);
@@ -217,10 +217,10 @@ async fn session<T: Read + Write>(
     }
 }
 
-fn pty_request() -> sunset::Pty {
+fn pty_request(cols: u32) -> sunset::Pty {
     sunset::Pty {
         term: String::try_from(PTY_TERM).unwrap_or_default(),
-        cols: PTY_COLS,
+        cols,
         rows: PTY_ROWS,
         width: 0,
         height: 0,

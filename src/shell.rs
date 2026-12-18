@@ -128,13 +128,12 @@ impl<T: Read> Term<'_, T> {
         let _ = self.io.flush().await;
         let deadline = Instant::now() + WIDTH_QUERY_WAIT;
         loop {
-            if let Some((range, cols)) = find_cpr(&self.inbuf[self.in_pos..self.in_len]) {
+            let reply = find_cpr(&self.inbuf[self.in_pos..self.in_len], |c| WIDTH_RANGE.contains(&c));
+            if let Some((range, cols)) = reply {
                 let (start, end) = (self.in_pos + range.start, self.in_pos + range.end);
                 self.inbuf.copy_within(end..self.in_len, start);
                 self.in_len -= end - start;
-                if WIDTH_RANGE.contains(&cols) {
-                    self.view = View::new(cols);
-                }
+                self.view = View::new(cols);
                 return Ok(());
             }
             // Make room at the end of the buffer for more input.
@@ -192,6 +191,11 @@ impl<T: Write> Term<'_, T> {
     /// Only on a terminal (not for `ssh board cmd` output).
     pub(crate) async fn restore_modes(&mut self) -> Result<(), T::Error> {
         if self.crlf { self.raw(SANE_TERMINAL).await } else { Ok(()) }
+    }
+
+    /// Terminal width in use (probed, or assumed).
+    pub(crate) fn cols(&self) -> usize {
+        self.view.cols()
     }
 
     /// Text on the command line, through the line view.

@@ -30,3 +30,24 @@ fn openssh_pubkey_round_trip() {
     assert_eq!((k, comment), (key, "me@host"));
     assert!(codec::parse_openssh_pubkey("ssh-rsa AAAA x").is_err());
 }
+
+#[test]
+fn base64_is_strict() {
+    let mut out = [0u8; 8];
+    assert_eq!(codec::base64_decode("aGk=", &mut out), Some(2));
+    assert_eq!(codec::base64_decode("aGk", &mut out), Some(2));
+    assert_eq!(codec::base64_decode("aGk=x", &mut out), None); // data after padding
+    assert_eq!(codec::base64_decode("aGkx=", &mut out), None); // wrong padding length
+    assert_eq!(codec::base64_decode("aGkxa", &mut out), None); // 1 char left over
+    assert_eq!(codec::base64_decode("aGl=", &mut out), None); // stray bits
+}
+
+#[test]
+fn pubkey_fields_may_use_tabs_and_runs_of_spaces() {
+    let key = [7u8; 32];
+    let line = codec::openssh_pubkey_line(&key, "");
+    let b64 = line.as_str().split(' ').nth(1).unwrap();
+    let pasted = format!("ssh-ed25519\t {b64}   me@host ");
+    let (k, comment) = codec::parse_openssh_pubkey(&pasted).unwrap();
+    assert_eq!((k, comment), (key, "me@host"));
+}

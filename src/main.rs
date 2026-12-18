@@ -37,7 +37,7 @@ use embassy_stm32::peripherals::{ETH, ETH_SMA, RNG, UART4, USART2, USART3, USART
 use embassy_stm32::spi::Spi;
 use embassy_stm32::rng::Rng;
 use embassy_stm32::usart::{BufferedInterruptHandler, BufferedUart};
-use embassy_stm32::{Config, bind_interrupts, eth, uid};
+use embassy_stm32::{Config, bind_interrupts, eth, pac, uid};
 use embassy_time::Timer;
 use panic_probe as _;
 use static_cell::StaticCell;
@@ -89,13 +89,18 @@ async fn link_task(stack: Stack<'static>, mut led: Output<'static>) -> ! {
     }
 }
 
+/// TX buffer of the bridge UARTs (see `uart::Paced`).
+const PORT_TX_BUF: usize = 1024;
+/// TX buffer of the console UART (see `uart::Paced`).
+const CONSOLE_TX_BUF: usize = 1024;
+
 /// Local console on the ST-LINK virtual COM port (USART3, 115200 8N1).
 /// No login: physical USB access already implies SWD (full) access.
 #[embassy_executor::task]
 async fn console_task(ctx: &'static Ctx, mut uart: BufferedUart<'static>) -> ! {
     let who = shell::Who { user: "console", tty: "console", cols: shell::REMOTE_COLS };
     // Paced: see uart::Paced (output would otherwise stall past 1 KiB).
-    let mut io = uart::Paced(&mut uart);
+    let mut io = uart::Paced::new(&mut uart, CONSOLE_TX_BUF);
     loop {
         if let Err(e) = shell::run_interactive(&mut io, ctx, &who).await {
             warn!("console: {:?}", e);
@@ -157,7 +162,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut flash = Flash::new_blocking(p.FLASH);
     let hostkey = hostkey::load_or_create(&mut flash);
     info!("SSH host key: ssh-ed25519 {}", hostkey.fingerprint.as_str());
-    let settings = config::Store::load(flash);
+    let settings = config::Store::load(flash, hostkey.settings_lost);
     let (pw_in_flash, pw_auth, kbd_jis) = settings.with(|s| (s.password.is_some(), s.password_auth, s.kbd_jis));
     ctx::set_hostname(&settings.with(|s| s.hostname.clone()));
     info!("hostname: {}", ctx::hostname().as_str());
@@ -207,42 +212,42 @@ async fn main(spawner: Spawner) -> ! {
     // UART ports for `bridge`. RX buffers are large so a busy SSH link
     // does not immediately overrun at high baud rates.
     let line = LineConfig::DEFAULT;
-    static U6_TX: StaticCell<[u8; 1024]> = StaticCell::new();
+    static U6_TX: StaticCell<[u8; PORT_TX_BUF]> = StaticCell::new();
     static U6_RX: StaticCell<[u8; 4096]> = StaticCell::new();
     let uart6 = unwrap!(BufferedUart::new(
         p.USART6,
         p.PG9,  // RX  (morpho CN11 pin 63)
         p.PG14, // TX  (morpho CN12 pin 61, also Zio D4 on CN10)
-        U6_TX.init([0; 1024]),
+        U6_TX.init([0; PORT_TX_BUF]),
         U6_RX.init([0; 4096]),
         Irqs,
         uart::usart_config(line),
     ));
-    static U2_TX: StaticCell<[u8; 1024]> = StaticCell::new();
+    static U2_TX: StaticCell<[u8; PORT_TX_BUF]> = StaticCell::new();
     static U2_RX: StaticCell<[u8; 4096]> = StaticCell::new();
     let uart2 = unwrap!(BufferedUart::new(
         p.USART2,
         p.PD6, // RX  (Zio CN9 pin 4)
         p.PD5, // TX  (Zio CN9 pin 6)
-        U2_TX.init([0; 1024]),
+        U2_TX.init([0; PORT_TX_BUF]),
         U2_RX.init([0; 4096]),
         Irqs,
         uart::usart_config(line),
     ));
     static PORTS: StaticCell<[Port; 2]> = StaticCell::new();
     let ports: &'static [Port] = PORTS.init([
-        Port::new("uart6", "TX=PG14(CN12-61/D4) RX=PG9(CN11-63)", uart6, line),
-        Port::new("uart2", "TX=PD5(CN9-6) RX=PD6(CN9-4)", uart2, line),
+        Port::new("uart6", "TX=PG14(CN12-61/D4) RX=PG9(CN11-63)", uart6, pac::USART6, PORT_TX_BUF, line),
+        Port::new("uart2", "TX=PD5(CN9-6) RX=PD6(CN9-4)", uart2, pac::USART2, PORT_TX_BUF, line),
     ]);
 
     // ST-LINK VCP console (USART3 PD8/PD9).
-    static U3_TX: StaticCell<[u8; 1024]> = StaticCell::new();
+    static U3_TX: StaticCell<[u8; CONSOLE_TX_BUF]> = StaticCell::new();
     static U3_RX: StaticCell<[u8; 256]> = StaticCell::new();
     let console = unwrap!(BufferedUart::new(
         p.USART3,
         p.PD9, // RX
         p.PD8, // TX
-        U3_TX.init([0; 1024]),
+        U3_TX.init([0; CONSOLE_TX_BUF]),
         U3_RX.init([0; 256]),
         Irqs,
         uart::usart_config(line),

@@ -49,6 +49,16 @@ impl StaticIp {
         let m = Self::mask(self.prefix);
         u32::from(self.addr) & m == u32::from(other) & m
     }
+
+    /// `a` is this subnet's network or broadcast address (/31 and /32
+    /// have neither).
+    fn is_subnet_edge(&self, a: Ipv4Addr) -> bool {
+        if self.prefix > 30 {
+            return false;
+        }
+        let host = u32::from(a) & !Self::mask(self.prefix);
+        host == 0 || host == !Self::mask(self.prefix)
+    }
 }
 
 impl fmt::Display for StaticIp {
@@ -97,11 +107,8 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<StaticIp, &'
     if !usable_host(addr) {
         return Err("address is not a usable host address");
     }
-    if prefix <= 30 {
-        let host = u32::from(addr) & !StaticIp::mask(prefix);
-        if host == 0 || host == !StaticIp::mask(prefix) {
-            return Err("address is the network or broadcast address");
-        }
+    if ip.is_subnet_edge(addr) {
+        return Err("address is the network or broadcast address");
     }
     while let Some(kw) = args.next() {
         let val = args.next().ok_or("missing value after gw/dns")?;
@@ -113,6 +120,9 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<StaticIp, &'
                 }
                 if !ip.same_subnet(g) {
                     return Err("gateway is not in the subnet");
+                }
+                if ip.is_subnet_edge(g) {
+                    return Err("gateway is the network or broadcast address");
                 }
                 ip.gateway = Some(g);
             }

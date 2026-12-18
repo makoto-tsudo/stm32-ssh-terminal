@@ -7,7 +7,14 @@
 //! record, erases the sector and writes both records back (src/hostkey.rs
 //! does the same in the other direction). An interrupted save (power loss
 //! during the ~1-2 s erase) loses both; the board then boots with a new
-//! host key and default settings.
+//! host key.
+//!
+//! Damaged settings (bad checksum, undecodable, unreadable flash) do not
+//! fall back to factory settings as such: those would re-enable password
+//! login with the build-time password on a board whose owner had turned
+//! it off. Instead the board runs with defaults *with SSH password login
+//! off*, writes nothing, and says so (`auth`, boot log). The console and
+//! public keys added again then get it back in shape.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
@@ -24,7 +31,7 @@ pub use term_core::settings::{
 };
 use term_core::settings::{HOSTKEY_RECORD_LEN, RECORD_MAX, RecordError, SECTOR_SIZE, decode_record, encode_record};
 
-use crate::hostkey::CONFIG_OFFSET;
+use crate::hostkey::{CONFIG_OFFSET, read_config};
 
 const SETTINGS_OFFSET: u32 = CONFIG_OFFSET + term_core::settings::SETTINGS_OFFSET;
 
@@ -43,17 +50,30 @@ pub fn client_key(s: &Settings) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&s.client_seed)
 }
 
-fn read_settings(flash: &mut Flash<'_, Blocking>) -> Option<Settings> {
+// Only ever a short-lived local value: the size difference does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Loaded {
+    Ok(Settings),
+    /// Never written (erased flash): first boot.
+    Missing,
+    /// Present but unusable.
+    Damaged,
+}
+
+fn read_settings() -> Loaded {
     let mut rec = [0u8; RECORD_MAX];
-    flash.blocking_read(SETTINGS_OFFSET, &mut rec).ok()?;
+    if read_config(SETTINGS_OFFSET, &mut rec).is_err() {
+        warn!("settings record unreadable (flash ECC error)");
+        return Loaded::Damaged;
+    }
     let result = decode_record(&rec);
     rec.zeroize();
     match result {
-        Ok(s) => Some(s),
-        Err(RecordError::Missing) => None,
+        Ok(s) => Loaded::Ok(s),
+        Err(RecordError::Missing) => Loaded::Missing,
         Err(e) => {
             warn!("settings record unusable: {:?}", defmt::Debug2Format(&e));
-            None
+            Loaded::Damaged
         }
     }
 }
@@ -73,8 +93,10 @@ fn write_settings(flash: &mut Flash<'_, Blocking>, s: &Settings) -> Result<(), S
 
     // Keep the host key record across the sector erase.
     let mut hostkey = [0u8; HOSTKEY_RECORD_LEN];
+    // An unreadable host key record is not kept: a new key is made at the
+    // next boot, as for any invalid record.
+    let _ = read_config(CONFIG_OFFSET, &mut hostkey);
     let r = (|| {
-        flash.blocking_read(CONFIG_OFFSET, &mut hostkey)?;
         flash.blocking_erase(CONFIG_OFFSET, CONFIG_OFFSET + SECTOR_SIZE)?;
         if hostkey.iter().any(|&b| b != 0xFF) {
             flash.blocking_write(CONFIG_OFFSET, &hostkey)?;
@@ -93,19 +115,35 @@ fn write_settings(flash: &mut Flash<'_, Blocking>, s: &Settings) -> Result<(), S
 
 pub struct Store {
     settings: CriticalSectionMutex<RefCell<Settings>>,
+    /// Settings in flash were damaged; running on safe defaults (see the
+    /// module documentation) until the next successful save.
+    damaged: core::sync::atomic::AtomicBool,
     flash: Mutex<CriticalSectionRawMutex, Flash<'static, Blocking>>,
 }
 
 impl Store {
     /// Load settings (creating defaults on first boot). Call after the host key
-    /// has been loaded, so a first-boot save keeps it.
-    pub fn load(mut flash: Flash<'static, Blocking>) -> Self {
-        let settings = match read_settings(&mut flash) {
-            Some(s) => {
+    /// has been loaded, so a first-boot save keeps it. `lost`: the host key
+    /// code had to discard an unreadable settings record.
+    pub fn load(mut flash: Flash<'static, Blocking>, lost: bool) -> Self {
+        let mut damaged = false;
+        let loaded = match read_settings() {
+            Loaded::Missing if lost => Loaded::Damaged,
+            l => l,
+        };
+        let settings = match loaded {
+            Loaded::Ok(s) => {
                 info!("settings loaded ({} authorized keys, {} known hosts)", s.auth_keys.len(), s.known_hosts.len());
                 s
             }
-            None => {
+            Loaded::Damaged => {
+                warn!("settings damaged: running on defaults with SSH password login OFF (nothing written)");
+                damaged = true;
+                let mut s = new_default();
+                s.password_auth = false;
+                s
+            }
+            Loaded::Missing => {
                 info!("no settings in flash, creating defaults");
                 let s = new_default();
                 if let Err(e) = write_settings(&mut flash, &s) {
@@ -114,7 +152,16 @@ impl Store {
                 s
             }
         };
-        Self { settings: CriticalSectionMutex::new(RefCell::new(settings)), flash: Mutex::new(flash) }
+        Self {
+            settings: CriticalSectionMutex::new(RefCell::new(settings)),
+            damaged: core::sync::atomic::AtomicBool::new(damaged),
+            flash: Mutex::new(flash),
+        }
+    }
+
+    /// Running on safe defaults because the stored settings were damaged.
+    pub fn damaged(&self) -> bool {
+        self.damaged.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Read access to the current settings.
@@ -137,6 +184,7 @@ impl Store {
         if result.is_ok() {
             write_settings(&mut flash, &new)?;
             self.settings.lock(|s| *s.borrow_mut() = new);
+            self.damaged.store(false, core::sync::atomic::Ordering::Relaxed);
         }
         Ok(result)
     }

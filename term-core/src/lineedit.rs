@@ -281,6 +281,11 @@ impl View {
         Self { cols: if cols < 2 { 2 } else { cols }, pos: 0, at_edge: false }
     }
 
+    /// Terminal width this view assumes.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
     /// The cursor is at the start of a new prompt.
     pub fn start(&mut self) {
         self.pos = 0;
@@ -338,14 +343,17 @@ impl View {
     }
 }
 
-/// Find a cursor position report (`ESC [ row ; col R`) in terminal input.
-/// Returns its byte range and the column.
-pub fn find_cpr(buf: &[u8]) -> Option<(core::ops::Range<usize>, usize)> {
+/// Find a cursor position report (`ESC [ row ; col R`) whose column
+/// passes `accept`. Returns its byte range and the column. Others are
+/// skipped: Shift/Ctrl+F3 send the same shape (`ESC [ 1 ; 2 R`), with the
+/// modifier code (2..16) in place of the column.
+pub fn find_cpr(buf: &[u8], accept: impl Fn(usize) -> bool) -> Option<(core::ops::Range<usize>, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
         if buf[i] == 0x1b
             && buf[i + 1] == b'['
             && let Some((len, col)) = parse_cpr(&buf[i + 2..])
+            && accept(col)
         {
             return Some((i..i + 2 + len, col));
         }

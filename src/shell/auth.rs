@@ -56,6 +56,10 @@ pub(super) async fn cmd_auth<'a, T: Write>(
     match (args.next(), args.next()) {
         (None, _) => {
             let (pw, pw_set, keys) = ctx.config.with(|s| (s.password_auth, s.password.is_some(), s.auth_keys.len()));
+            if ctx.config.damaged() {
+                out!(t, "WARNING    settings in flash were damaged: running on defaults,\n");
+                out!(t, "           SSH password login off; nothing saved until the next change\n");
+            }
             out!(t, "user       {}\n", crate::ssh::USER);
             out!(
                 t,

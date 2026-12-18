@@ -47,3 +47,11 @@ fn hostnames() {
         assert!(validate_hostname(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn gateway_cannot_be_network_or_broadcast() {
+    assert!(p("192.168.1.50/24 gw 192.168.1.255").is_err());
+    assert!(p("192.168.1.50/24 gw 192.168.1.0").is_err());
+    assert!(p("192.168.1.50/24 gw 192.168.1.1").is_ok());
+    assert!(p("10.0.0.1/31 gw 10.0.0.0").is_ok()); // /31 has no network address
+}
