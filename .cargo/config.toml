@@ -13,3 +13,5 @@ DEFMT_LOG = "info"
 # Host-side unit tests of the hardware-independent crate (the default build
 # target above is the MCU, which cannot run tests).
 test-core = "test -p term-core --target x86_64-pc-windows-msvc"
+# Release build + .bin / .hex next to the ELF (xtask/src/main.rs).
+dist = "run -q -p xtask --target x86_64-pc-windows-msvc -- dist"

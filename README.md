@@ -32,6 +32,12 @@ SSH host key: ssh-ed25519 SHA256:xxxxxxxx...
 IPv4 up: 192.168.1.50/24 ...  ->  ssh <user>@192.168.1.50
 ```
 
+### .bin / .hex を作る（ほかの書き込みツール用）
+```powershell
+$env:SSH_USER = "admin"; $env:SSH_PASSWORD = "<任意の強いパスワード>"; cargo dist
+```
+release ビルドをしてから、`target/thumbv7em-none-eabihf/release/` に `stm32-ssh-terminal.bin` と `stm32-ssh-terminal.hex` を作ります（ELF と同じ場所）。変換には Rust に付属の `rust-objcopy` を使うので、追加のインストールは要りません。`.bin` にはアドレスの情報がないため、STM32CubeProgrammer などでは書き込み先を `0x0800_0000` にしてください。`.hex` はそのまま書き込めます。どちらも設定用のセクタには届かないので、保存済みの設定とホスト鍵は残ります。
+
 ## 接続
 ```powershell
 ssh admin@192.168.1.50
@@ -315,6 +321,7 @@ cargo test-core
 ### その他
 | ファイル | 役割 |
 |---|---|
+| `xtask/` | `cargo dist`（release ビルドと .bin / .hex の作成、PC で実行） |
 | `tools/mkfont.py` | BDF フォントからファームウェア用フォントへの変換（PC で実行） |
 | `fonts/jfont16.bin` | 変換済みの東雲 16 ドットフォント（なくてもビルドはできる） |
 | `fonts/SHINONOME-LICENSE.txt` | 東雲フォントのライセンス（Public Domain）と入手元 |

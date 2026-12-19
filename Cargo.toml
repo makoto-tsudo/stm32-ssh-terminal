@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [workspace]
-members = ["term-core"]
+members = ["term-core", "xtask"]
 
 [workspace.package]
 edition = "2024"

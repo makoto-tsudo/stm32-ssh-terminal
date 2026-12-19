@@ -1,0 +1,9 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Build helpers run on the host: `cargo dist` (release ELF -> .bin / .hex)"
+
+[dependencies]
