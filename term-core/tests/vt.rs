@@ -319,3 +319,36 @@ fn invalid_utf8_shows_replacement() {
     assert_eq!(row(&v, 0), "?a?b?c?d");
     let _ = NARROW;
 }
+
+#[test]
+fn unterminated_string_ends_at_next_escape() {
+    for start in ["\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"] {
+        let mut v = Vt::new();
+        v.feed(b"old");
+        v.feed(start.as_bytes());
+        v.feed(b"noise\x1b[2;1Hprompt");
+        assert_eq!(row(&v, 1), "prompt", "{start:?}");
+        v.feed(start.as_bytes());
+        v.feed(b"noise\x1bclogin");
+        assert_eq!((row(&v, 0).as_str(), row(&v, 1).as_str()), ("login", ""), "{start:?}");
+    }
+}
+
+#[test]
+fn bottom_margin_past_the_last_row_is_clamped() {
+    let mut v = Vt::new();
+    v.feed(b"top\x1b[5;999r\x1b[30;1Hx\r\n");
+    assert_eq!((row(&v, 0).as_str(), row(&v, 28).as_str()), ("top", "x"));
+    assert_eq!(v.take_scrolled(), 0);
+}
+
+#[test]
+fn leaving_the_main_screen_as_alternate_keeps_it() {
+    // Sent after `ssh` / `bridge` whether or not the screen is in use.
+    let mut v = Vt::new();
+    v.feed(b"text\x1b[?1049l+");
+    assert_eq!(row(&v, 0), "text+");
+    // DECSC inside the alternate screen does not change where 1049l goes.
+    v.feed(b"\x1b[3;7H\x1b[?1049h\x1b[9;9H\x1b7\x1b8\x1b[?1049l");
+    assert_eq!((v.cursor_x, v.cursor_y), (6, 2));
+}

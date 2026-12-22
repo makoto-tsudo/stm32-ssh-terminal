@@ -51,9 +51,14 @@ const CLEAR_SCREEN: &[u8] = b"\x1b[2J\x1b[H";
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 /// Undo terminal modes a remote program or device may have left behind
 /// (after `ssh` / `bridge`), keeping the screen and cursor position:
-/// scroll region, origin mode, attributes, autowrap, visible cursor,
-/// normal cursor keys, ASCII character set.
-const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1l\x1b(B\x0f";
+/// scroll region, origin mode, alternate screen, attributes, autowrap,
+/// visible cursor, normal cursor and keypad keys, mouse and focus reports,
+/// bracketed paste, ASCII character set.
+///
+/// `?1049l` comes right after a cursor save: where the alternate screen is
+/// not in use, terminals may still restore the saved cursor.
+const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[?1049l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1l\x1b>\
+    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b(B\x0f";
 /// Login name length on the LCD login prompt.
 const LOGIN_NAME_MAX: usize = 32;
 /// Delay after a failed local login.
@@ -296,7 +301,7 @@ impl<T: Write> Write for Term<'_, T> {
 }
 
 /// Read one line (for prompts). Returns `None` on Ctrl-C / Ctrl-D / EOF,
-/// and after "input too long" for more than `N` characters.
+/// and, with a message, for more than `N` or non-ASCII characters.
 /// With `echo == false` nothing is echoed (passwords).
 pub(crate) async fn read_line<T: Read + Write, const N: usize>(
     t: &mut Term<'_, T>,
@@ -315,6 +320,11 @@ pub(crate) async fn read_line<T: Read + Write, const N: usize>(
     if p.too_long() {
         p.line_mut().as_mut_str().zeroize();
         out!(t, "input too long (max {} characters)\n", N);
+        return Ok(None);
+    }
+    if p.non_ascii() {
+        p.line_mut().as_mut_str().zeroize();
+        out!(t, "only ASCII characters are supported here\n");
         return Ok(None);
     }
     Ok(Some(p.take()))

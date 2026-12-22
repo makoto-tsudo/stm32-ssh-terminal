@@ -212,3 +212,31 @@ fn cursor_position_report_is_found() {
     let (r, col) = find_cpr(b"\x1b[1;2R\x1b[3;120R", wide).unwrap();
     assert_eq!((r, col), (6..14, 120));
 }
+
+#[test]
+fn prompt_reports_non_ascii() {
+    let mut p = Prompt::<16>::new();
+    for b in "p\u{e4}ss".bytes() {
+        p.feed(b);
+    }
+    assert!(p.non_ascii() && !p.too_long());
+    // Which character a Backspace means is unknown: nothing is erased.
+    assert_eq!(p.feed(0x7f), PromptAction::Nothing);
+    let mut p = Prompt::<16>::new();
+    p.feed(b'a');
+    assert!(!p.non_ascii());
+}
+
+#[test]
+fn alt_arrow_is_not_typed() {
+    let mut ed = LineEditor::new();
+    feed(&mut ed, b"ls\r");
+    ed.take_command();
+    assert_eq!(feed(&mut ed, b"\x1b\x1b[A").last(), Some(&Action::Redraw));
+    assert_eq!(ed.line(), "ls");
+    let mut p = Prompt::<16>::new();
+    for b in b"\x1b\x1b[Aok" {
+        p.feed(*b);
+    }
+    assert_eq!(p.take().as_str(), "ok");
+}

@@ -100,6 +100,11 @@ pub struct Vt {
     origin_mode: bool,
     pen: Pen,
     saved: Saved,
+    /// Alternate screen selected (there is no second buffer: switching
+    /// only clears).
+    alt: bool,
+    /// Cursor to go back to when `CSI ? 1049 l` leaves it.
+    main_cursor: Saved,
     top: usize,
     bottom: usize, // inclusive
     g0_line: bool,
@@ -145,6 +150,8 @@ impl Vt {
             origin_mode: false,
             pen: Pen::DEFAULT,
             saved: Saved { x: 0, y: 0, pen: Pen::DEFAULT },
+            alt: false,
+            main_cursor: Saved { x: 0, y: 0, pen: Pen::DEFAULT },
             top: 0,
             bottom: ROWS - 1,
             g0_line: false,
@@ -182,6 +189,8 @@ impl Vt {
         self.shift_out = false;
         self.state = State::Ground;
         self.saved = Saved { x: 0, y: 0, pen: Pen::DEFAULT };
+        self.alt = false;
+        self.main_cursor = self.saved;
         self.app_cursor = false;
     }
 
@@ -236,7 +245,16 @@ impl Vt {
                 0x1b => self.state = State::OscEsc,
                 _ => {}
             },
-            State::OscEsc => self.state = if b == b'\\' { State::Ground } else { State::Osc },
+            State::OscEsc => {
+                if b == b'\\' {
+                    self.state = State::Ground;
+                } else {
+                    // Not ST: the string was cut off (or was line noise) and
+                    // a new sequence begins. Going on with the string would
+                    // swallow everything, even a reset.
+                    self.esc(b);
+                }
+            }
             State::EscInter => {
                 if (0x30..=0x7e).contains(&b) {
                     self.state = State::Ground;
@@ -628,8 +646,9 @@ impl Vt {
             b'm' => self.sgr(),
             b'r' => {
                 let top = self.param(0, 1) - 1;
-                let bottom = self.param(1, ROWS as u16) - 1;
-                if top < bottom && bottom < ROWS {
+                // A bottom margin past the last row means the last row.
+                let bottom = self.param(1, ROWS as u16).min(ROWS) - 1;
+                if top < bottom {
                     self.top = top;
                     self.bottom = bottom;
                     self.goto(0, 0);
@@ -663,15 +682,20 @@ impl Vt {
                 25 => self.cursor_visible = set,
                 mode @ (47 | 1047 | 1049) => {
                     // Alternate screen: no second buffer, just clear.
-                    if set && mode == 1049 {
-                        self.save_cursor();
+                    // Leaving it when it is not in use does nothing.
+                    if !set && !self.alt {
+                        continue;
                     }
+                    if set && !self.alt {
+                        self.main_cursor = self.cursor();
+                    }
+                    self.alt = set;
                     let saved_pen = self.pen;
                     self.pen = Pen::DEFAULT;
                     self.erase_rows(0..ROWS);
                     self.pen = saved_pen;
                     if !set && mode == 1049 {
-                        self.restore_cursor();
+                        self.set_cursor(self.main_cursor);
                     }
                 }
                 _ => {}
@@ -872,15 +896,23 @@ impl Vt {
         self.cursor_y = y as usize;
     }
 
+    fn cursor(&self) -> Saved {
+        Saved { x: self.cursor_x, y: self.cursor_y, pen: self.pen }
+    }
+
+    fn set_cursor(&mut self, s: Saved) {
+        self.cursor_x = s.x.min(COLS - 1);
+        self.cursor_y = s.y.min(ROWS - 1);
+        self.pen = s.pen;
+        self.wrap_pending = false;
+    }
+
     fn save_cursor(&mut self) {
-        self.saved = Saved { x: self.cursor_x, y: self.cursor_y, pen: self.pen };
+        self.saved = self.cursor();
     }
 
     fn restore_cursor(&mut self) {
-        self.cursor_x = self.saved.x.min(COLS - 1);
-        self.cursor_y = self.saved.y.min(ROWS - 1);
-        self.pen = self.saved.pen;
-        self.wrap_pending = false;
+        self.set_cursor(self.saved);
     }
 }
 

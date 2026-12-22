@@ -43,6 +43,17 @@ enum EscState {
     Csi,
 }
 
+impl EscState {
+    /// State after `b`, the byte that follows an ESC.
+    fn after_escape(self, b: u8) -> Self {
+        match b {
+            b'[' | b'O' => EscState::Csi,
+            0x1b => EscState::Escape, // Alt + arrow key: ESC ESC [ A
+            _ => EscState::Ground,
+        }
+    }
+}
+
 /// Command line editor.
 ///
 /// Keys: Backspace, Ctrl-C (cancel line), Ctrl-D (logout on empty line),
@@ -76,7 +87,7 @@ impl LineEditor {
         // ANSI escape sequences (arrow keys etc.)
         match self.esc {
             EscState::Escape => {
-                self.esc = if b == b'[' || b == b'O' { EscState::Csi } else { EscState::Ground };
+                self.esc = self.esc.after_escape(b);
                 return Action::Nothing;
             }
             EscState::Csi => {
@@ -179,12 +190,14 @@ pub enum PromptAction {
 /// One-off prompt input (`login:`, `Password:`, `yes/no`).
 ///
 /// Escape sequences (arrow and function keys) are ignored rather than
-/// typed in, and input longer than `N` is remembered so the caller can
-/// refuse it instead of silently using a cut-off password.
+/// typed in. Input longer than `N` or with non-ASCII characters (which are
+/// not supported) is remembered so the caller can refuse it instead of
+/// silently using a password with characters missing.
 pub struct Prompt<const N: usize> {
     line: String<N>,
     esc: EscState,
     too_long: bool,
+    non_ascii: bool,
 }
 
 impl<const N: usize> Default for Prompt<N> {
@@ -195,12 +208,17 @@ impl<const N: usize> Default for Prompt<N> {
 
 impl<const N: usize> Prompt<N> {
     pub const fn new() -> Self {
-        Self { line: String::new(), esc: EscState::Ground, too_long: false }
+        Self { line: String::new(), esc: EscState::Ground, too_long: false, non_ascii: false }
     }
 
     /// More than `N` characters were typed.
     pub fn too_long(&self) -> bool {
         self.too_long
+    }
+
+    /// Non-ASCII characters were typed (and left out).
+    pub fn non_ascii(&self) -> bool {
+        self.non_ascii
     }
 
     /// The input so far (cleared by `take`).
@@ -215,7 +233,7 @@ impl<const N: usize> Prompt<N> {
     pub fn feed(&mut self, b: u8) -> PromptAction {
         match self.esc {
             EscState::Escape => {
-                self.esc = if b == b'[' || b == b'O' { EscState::Csi } else { EscState::Ground };
+                self.esc = self.esc.after_escape(b);
                 return PromptAction::Nothing;
             }
             EscState::Csi => {
@@ -234,8 +252,8 @@ impl<const N: usize> Prompt<N> {
                 PromptAction::Nothing
             }
             0x7f | 0x08 => {
-                if self.too_long {
-                    // Characters past the limit were dropped: erasing one
+                if self.too_long || self.non_ascii {
+                    // Some characters were dropped: erasing one
                     // of them must not take one off the stored text.
                     PromptAction::Nothing
                 } else if self.line.pop().is_some() {
@@ -251,6 +269,10 @@ impl<const N: usize> Prompt<N> {
                     self.too_long = true;
                     PromptAction::Nothing
                 }
+            }
+            0x80.. => {
+                self.non_ascii = true;
+                PromptAction::Nothing
             }
             _ => PromptAction::Nothing,
         }
