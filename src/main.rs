@@ -32,7 +32,7 @@ use defmt::{info, unwrap, warn};
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_net::{Stack, StackResources};
-use embassy_stm32::eth::{Ethernet, GenericPhy, PacketQueue, Sma};
+use embassy_stm32::eth::{Ethernet, GenericPhy, PacketQueue, Sma, StationManagement};
 use embassy_stm32::flash::Flash;
 use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
 use embassy_stm32::peripherals::{ETH, ETH_SMA, RNG, UART4, USART2, USART3, USART6};
@@ -75,6 +75,33 @@ bind_interrupts!(struct Irqs {
 });
 
 type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
+
+/// Let the PHY offer only 100 Mbps full duplex, and negotiate again.
+///
+/// embassy-stm32 fixes the MAC to that mode but leaves the PHY offering
+/// all modes: with a 10 Mbps or half-duplex partner the link came up and
+/// no (or hardly any) traffic got through. Now such a link stays down.
+fn advertise_100_full(device: &mut Device) {
+    // IEEE 802.3 clause 22 registers.
+    const BCR: u8 = 0;
+    const ID1: u8 = 2;
+    const ADVERTISE: u8 = 4;
+    const BCR_100M: u16 = 1 << 13;
+    const BCR_AUTONEG: u16 = 1 << 12;
+    const BCR_RESTART_AUTONEG: u16 = 1 << 9;
+    const ADVERTISE_100_FULL: u16 = 1 << 8;
+    const ADVERTISE_802_3: u16 = 1;
+
+    let sma = device.phy_mut().station_management();
+    // The first address that answers, as `GenericPhy` picks it (no answer
+    // reads as all ones).
+    let Some(addr) = (0..32).find(|&a| sma.smi_read(a, ID1) != 0xFFFF) else {
+        warn!("Ethernet PHY not found: link modes not restricted");
+        return;
+    };
+    sma.smi_write(addr, ADVERTISE, ADVERTISE_100_FULL | ADVERTISE_802_3);
+    sma.smi_write(addr, BCR, BCR_100M | BCR_AUTONEG | BCR_RESTART_AUTONEG);
+}
 
 /// DHCP + DNS + SSH sessions + SSH client + NTP (UDP) + spare.
 /// Sockets in use at most: DNS 1 + DHCP 1 + SSH server 2 + `ssh` clients
@@ -194,7 +221,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // NUCLEO-H753ZI RMII pinout (solder bridges in default state).
     static PACKETS: StaticCell<PacketQueue<4, 4>> = StaticCell::new();
-    let device = Ethernet::new(
+    let mut device = Ethernet::new(
         PACKETS.init(PacketQueue::<4, 4>::new()),
         p.ETH,
         Irqs,
@@ -210,6 +237,7 @@ async fn main(spawner: Spawner) -> ! {
         p.PA2, // MDIO
         p.PC1, // MDC
     );
+    advertise_100_full(&mut device);
 
     // Static address from flash, unless B1 is held at boot (recovery: DHCP).
     let mut static_ip = settings.with(|s| s.ip.clone());

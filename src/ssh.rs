@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use sunset::{ChanHandle, PubKey, ServEvent};
 use sunset_async::{ProgressHolder, SSHServer};
 
+use crate::config::PASSWORD_MAX;
 use crate::ctx::{Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
 use crate::duplex::Duplex;
 use crate::shell;
@@ -35,6 +36,29 @@ const PASSWORD: &str = match option_env!("SSH_PASSWORD") {
 };
 /// True when the firmware was built without `SSH_PASSWORD`.
 pub const DEFAULT_PASSWORD: bool = option_env!("SSH_PASSWORD").is_none();
+
+// Stop the build for values nobody could log in with: sunset drops clients
+// with longer user names, and the prompts take only ASCII up to a limit.
+const _: () = {
+    assert!(!USER.is_empty(), "SSH_USER is empty");
+    assert!(USER.len() <= sunset::config::MAX_USERNAME, "SSH_USER is too long (at most 31 characters)");
+    assert!(is_typeable(USER), "SSH_USER may contain only printable ASCII characters");
+    assert!(!PASSWORD.is_empty(), "SSH_PASSWORD is empty");
+    assert!(PASSWORD.len() <= PASSWORD_MAX, "SSH_PASSWORD is too long (at most 64 characters)");
+    assert!(is_typeable(PASSWORD), "SSH_PASSWORD may contain only printable ASCII characters");
+};
+
+const fn is_typeable(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !matches!(b[i], 0x20..=0x7E) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Wrong passwords allowed per connection before disconnecting.
 const MAX_AUTH_FAILURES: u32 = 3;

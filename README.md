@@ -32,6 +32,8 @@ SSH host key: ssh-ed25519 SHA256:xxxxxxxx...
 IPv4 up: 192.168.1.50/24 ...  ->  ssh <user>@192.168.1.50
 ```
 
+使えない値だと、ビルドがエラーで止まります。使えるのは、`SSH_USER` が 1〜31 文字、`SSH_PASSWORD` が 1〜64 文字で、どちらも ASCII の表示できる文字だけです。
+
 ### .bin / .hex を作る（ほかの書き込みツール用）
 ```powershell
 $env:SSH_USER = "admin"; $env:SSH_PASSWORD = "<任意の強いパスワード>"; cargo dist
@@ -338,4 +340,5 @@ cargo test-core
 - **exit status**: sunset-async 0.6 の公開版にはまだ exit-status を送る API がありません。そのため、`ssh host cmd` で実行したときの終了コードは意味を持ちません。
 - **MAC アドレス**: チップ UID から作るローカル管理アドレス（`02:xx:…`）です。
 - **クロック**: HSI → PLL1 で 400 MHz（VOS1）です。
+- **Ethernet の速度**: 100 Mbps の全二重だけに対応しています。10 Mbps や半二重の機器とはつながりません（リンクが上がりません）。スイッチ側で速度を固定しているときは、自動（オートネゴシエーション）に戻してください。
 - **RMII のピン**: PA1 / PA7 / PC4 / PC5 / PG13 / PB13 / PG11、MDIO は PA2、MDC は PC1 です（NUCLEO の出荷時の配線のまま）。
