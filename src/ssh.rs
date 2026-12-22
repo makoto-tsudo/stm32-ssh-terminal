@@ -139,6 +139,8 @@ async fn session(
     let user = RefCell::new(UserName::new());
     // A shell or exec request was accepted (ends the login timeout).
     let started = Cell::new(false);
+    // The client asked for a pty: its terminal is in raw mode.
+    let pty = Cell::new(false);
     let set_user = || {
         let mut u = user.borrow_mut();
         u.clear();
@@ -206,7 +208,10 @@ async fn session(
                             a.reject(sunset::ChanFail::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED)?;
                         }
                     }
-                    ServEvent::SessionPty(a) => a.succeed()?,
+                    ServEvent::SessionPty(a) => {
+                        a.succeed()?;
+                        pty.set(true);
+                    }
                     ServEvent::SessionEnv(a) => a.succeed()?,
                     ServEvent::SessionShell(a) => match sess.take() {
                         Some(ch) => {
@@ -260,7 +265,7 @@ async fn session(
         let who = shell::Who { user: &name, tty: &tty, cols: shell::REMOTE_COLS };
         match req {
             Request::Shell => shell::run_interactive(&mut stdio, ctx, &who).await?,
-            Request::Exec(cmd) => shell::run_exec(&mut stdio, ctx, &who, &cmd).await?,
+            Request::Exec(cmd) => shell::run_exec(&mut stdio, ctx, &who, &cmd, pty.get()).await?,
         }
         // Dropping the channel sends CHANNEL_CLOSE; the client then disconnects
         // (ends `serv.run`). Give it a moment before tearing down TCP.

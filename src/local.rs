@@ -297,6 +297,11 @@ impl KeyboardInput {
         push_input(&out);
     }
 
+    /// See `KeyboardState::report_lost`.
+    pub fn report_lost(&mut self) {
+        self.state.report_lost();
+    }
+
     pub fn is_repeating(&self) -> bool {
         self.state.is_repeating()
     }
@@ -331,12 +336,16 @@ pub async fn ch9350_task(mut uart: BufferedUart<'static>) -> ! {
         // (The buffered driver never returns line errors; it only logs them.)
         if let Ok(n) = r {
             for &b in &buf[..n] {
+                let errors = parser.stats.checksum_errors;
                 // Only a newly held key restarts the delay: other reports
                 // (modifiers, a second key, idle repeats) must not.
                 if let Some(report) = parser.push(b)
                     && kbd.report(&report)
                 {
                     repeat_at = Instant::now() + REPEAT_DELAY;
+                }
+                if parser.stats.checksum_errors != errors {
+                    kbd.report_lost();
                 }
             }
         }

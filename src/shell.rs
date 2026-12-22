@@ -381,9 +381,16 @@ pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Re
     }
 }
 
-/// Run a single command (`ssh admin@board status`), no pty.
-pub async fn run_exec<T: Read + Write>(io: &mut T, ctx: &Ctx, who: &Who<'_>, cmd: &str) -> Result<(), T::Error> {
-    let mut t = Term::new(io, false, who.cols);
+/// Run a single command (`ssh admin@board status`). With a pty (`ssh -t`)
+/// the output goes to a terminal in raw mode, as in an interactive shell.
+pub async fn run_exec<T: Read + Write>(
+    io: &mut T,
+    ctx: &Ctx,
+    who: &Who<'_>,
+    cmd: &str,
+    pty: bool,
+) -> Result<(), T::Error> {
+    let mut t = Term::new(io, pty, who.cols);
     let _ = execute(&mut t, ctx, who, cmd.trim()).await?;
     Ok(())
 }

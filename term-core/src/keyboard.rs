@@ -82,6 +82,14 @@ impl KeyboardState {
         self.repeat.is_some()
     }
 
+    /// A report was lost. It may have been a release, which is not sent
+    /// again: take all keys as released, so that none repeats forever and
+    /// pressing the same key again works.
+    pub fn report_lost(&mut self) {
+        self.prev = [0; 6];
+        self.repeat = None;
+    }
+
     /// Bytes for one auto-repeat of the held key.
     pub fn repeat(&self, layout: Layout, app_cursor: bool, out: &mut Out) {
         if let Some(k) = self.repeat {

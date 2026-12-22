@@ -8,6 +8,8 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::{ConfigV4, DhcpConfig, IpAddress, IpEndpoint, Ipv4Cidr, Stack, StaticConfigV4};
 use embassy_stm32::gpio::{Input, Output};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 use sunset::SignKey;
@@ -151,22 +153,62 @@ impl Ctx {
         }
     }
 
-    /// Switch IPv4 to a static address, or to DHCP (also restarts DHCP so
-    /// that a changed hostname is announced). Waits `DRAIN_DELAY` first so a
-    /// reply already written to a connection can still leave.
-    pub async fn apply_ipv4(&self, ip: Option<&StaticIp>) {
-        Timer::after(DRAIN_DELAY).await;
-        self.stack.set_config_v4(ipv4_config(ip));
-        set_net_static(ip.is_some());
+}
+
+static NET_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The saved address changed (otherwise only the hostname did).
+static NEW_ADDRESS: AtomicBool = AtomicBool::new(false);
+
+/// A saved network setting that the stack does not use yet.
+///
+/// Create it right after saving. Dropping it makes `net_change_task` put
+/// the setting into effect, so that happens even if the SSH session that
+/// made the change ends (and its shell is dropped) at any point after.
+#[must_use]
+pub struct NetChange {
+    address: bool,
+}
+
+impl NetChange {
+    /// `ip`: use the saved address (static or DHCP).
+    pub fn address() -> Self {
+        Self { address: true }
     }
 
-    /// Restart the DHCP client (to announce a new hostname), unless another
-    /// session switched to a static address meanwhile: the mode is checked
-    /// after `DRAIN_DELAY`, with no await between check and switch.
-    pub async fn restart_dhcp(&self) {
+    /// `hostname`: restart DHCP, if in use, to announce the new name.
+    pub fn hostname() -> Self {
+        Self { address: false }
+    }
+
+    /// Put it into effect and wait until that is done.
+    pub async fn apply(self) {
+        drop(self);
+        Timer::after(DRAIN_DELAY + Duration::from_millis(50)).await;
+    }
+}
+
+impl Drop for NetChange {
+    fn drop(&mut self) {
+        if self.address {
+            NEW_ADDRESS.store(true, Ordering::Relaxed);
+        }
+        NET_CHANGED.signal(());
+    }
+}
+
+/// Applies `NetChange`s, `DRAIN_DELAY` later so that a reply already
+/// written to a connection can still leave.
+#[embassy_executor::task]
+pub async fn net_change_task(ctx: &'static Ctx) -> ! {
+    loop {
+        NET_CHANGED.wait().await;
         Timer::after(DRAIN_DELAY).await;
-        if !net_is_static() {
-            self.stack.set_config_v4(ipv4_config(None));
+        if NEW_ADDRESS.swap(false, Ordering::Relaxed) {
+            let ip = ctx.config.with(|s| s.ip.clone());
+            ctx.stack.set_config_v4(ipv4_config(ip.as_ref()));
+            set_net_static(ip.is_some());
+        } else if !net_is_static() {
+            ctx.stack.set_config_v4(ipv4_config(None));
         }
     }
 }

@@ -53,3 +53,18 @@ fn auto_repeat() {
     st.report(&[0; 8], Layout::Us, false, &mut o);
     assert!(!st.is_repeating());
 }
+
+#[test]
+fn lost_release_report() {
+    let mut st = KeyboardState::new();
+    let b = [0, 0, 0x05, 0, 0, 0, 0, 0];
+    st.report(&b, Layout::Us, false, &mut Out::new());
+    assert!(st.is_repeating());
+    st.report_lost();
+    assert!(!st.is_repeating());
+    // The same key pressed again is a new press.
+    let mut o = Out::new();
+    st.report(&b, Layout::Us, false, &mut o);
+    assert_eq!(o.as_slice(), b"b");
+    assert!(st.is_repeating());
+}

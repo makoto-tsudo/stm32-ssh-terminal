@@ -310,6 +310,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(unwrap!(net_task(runner)));
     spawner.spawn(unwrap!(heartbeat_task(led_heartbeat)));
     spawner.spawn(unwrap!(link_task(stack, led_link)));
+    spawner.spawn(unwrap!(ctx::net_change_task(ctx)));
     for slot in 0..MAX_SESSIONS {
         spawner.spawn(unwrap!(ssh::ssh_task(ctx, slot)));
     }

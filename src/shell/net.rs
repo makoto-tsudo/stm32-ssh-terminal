@@ -7,7 +7,7 @@ use heapless::String;
 use super::{Display, Term};
 use crate::clock;
 use crate::config::HOST_MAX;
-use crate::ctx::{Ctx, hostname, net_is_static};
+use crate::ctx::{Ctx, NetChange, hostname, net_is_static};
 use crate::netcfg;
 use crate::sntp;
 
@@ -72,8 +72,9 @@ pub(super) async fn cmd_ip<'a, T: Write>(
         // Not saved, so not applied either: settings and stack agree.
         return t.saved(r).await;
     }
-    // Apply even if the terminal fails meanwhile (output errors are
-    // returned afterwards), so flash and the running stack agree.
+    // From here on the change is applied whatever happens to this session,
+    // so flash and the running stack agree.
+    let change = NetChange::address();
     let shown = async {
         t.saved(r).await?;
         match &new {
@@ -84,7 +85,7 @@ pub(super) async fn cmd_ip<'a, T: Write>(
         t.io.flush().await
     }
     .await;
-    ctx.apply_ipv4(new.as_ref()).await;
+    change.apply().await;
     shown
 }
 
@@ -112,8 +113,9 @@ pub(super) async fn cmd_hostname<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, name:
     }
     crate::ctx::set_hostname(name);
     if !net_is_static() {
-        // The DHCP hostname option is only sent when the client restarts.
-        // Output errors are returned after the restart (see cmd_ip).
+        // The DHCP hostname option is only sent when the client restarts
+        // (which happens even if this session ends, see cmd_ip).
+        let change = NetChange::hostname();
         let shown = async {
             t.saved(r).await?;
             out!(t, "restarting DHCP to announce the new name\n");
@@ -121,7 +123,7 @@ pub(super) async fn cmd_hostname<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, name:
             t.io.flush().await
         }
         .await;
-        ctx.restart_dhcp().await;
+        change.apply().await;
         return shown;
     }
     t.saved(r).await
