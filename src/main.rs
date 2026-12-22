@@ -16,6 +16,7 @@ mod client;
 mod clock;
 mod config;
 mod ctx;
+mod duplex;
 mod local;
 mod ra8875;
 mod hostkey;

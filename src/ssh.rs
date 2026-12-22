@@ -17,6 +17,7 @@ use sunset::{ChanHandle, PubKey, ServEvent};
 use sunset_async::{ProgressHolder, SSHServer};
 
 use crate::ctx::{Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
+use crate::duplex::Duplex;
 use crate::shell;
 
 const SSH_PORT: u16 = 22;
@@ -252,7 +253,7 @@ async fn session(
     // Runs the shell / exec once a channel is ready.
     let app = async {
         let (ch, req) = chan_pipe.receive().await;
-        let mut stdio = serv.stdio(ch).await?;
+        let mut stdio = Duplex::new(serv.stdio(ch).await?);
         let name = user.borrow().clone();
         let mut tty = String::<8>::new();
         let _ = write!(tty, "ssh{}", slot);

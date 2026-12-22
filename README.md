@@ -282,6 +282,7 @@ NUCLEO の USB（ST-LINK）は仮想 COM ポートとして見えます。TeraTe
 | `src/main.rs` | クロック、GPIO、Ethernet、ネットワークスタックの初期化、タスクの起動 |
 | `src/ctx.rs` | セッション間で共有する状態（LED、ボタン、セッション一覧）、名前解決、TCP ソケットの設定、IPv4 設定の切り替え |
 | `src/ssh.rs` | SSH サーバー（認証、チャネル、シェルと exec の振り分け） |
+| `src/duplex.rs` | SSH チャネルのラッパー。出力が相手の受信待ちで止まっている間も、入力を読み続ける |
 | `src/shell.rs` | シェルの本体（端末出力、行エディタの駆動、コマンドの振り分け）。`embedded_io_async` の Read/Write に対してジェネリックで、SSH、コンソール、LCD のどれでも使う |
 | `src/shell/net.rs` | `net`、`ip`、`hostname`、`date`、`ntp`、`tz` |
 | `src/shell/auth.rs` | `passwd`、`auth`、`authkey`、`clientkey`、`knownhosts` |

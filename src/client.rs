@@ -6,15 +6,16 @@
 //! Host keys are trusted on first use and remembered in flash (`knownhosts`).
 
 use core::cell::Cell;
+use core::pin::pin;
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::tcp::TcpSocket;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, with_timeout};
-use embedded_io_async::{Read, Write};
-use heapless::{String, Vec};
+use embassy_time::{Duration, Timer, with_timeout};
+use embedded_io_async::{ErrorType, Read, Write};
+use heapless::{Deque, String, Vec};
 use sunset::{CliEvent, PubKey, SignKey};
 use sunset_async::{ChanInOut, ProgressHolder, SSHClient};
 use term_core::serial::{ESCAPE_NAME, split_escape};
@@ -28,6 +29,15 @@ use crate::shell::{Term, read_line};
 
 const MAX_PASSWORD_PROMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keys waiting for the remote host to accept them.
+const TO_REMOTE_QUEUE: usize = 512;
+/// Longest wait at the end for queued keys to be sent.
+const DRAIN_AT_END: Duration = Duration::from_millis(500);
+/// After the server closed the connection: time to take the last data out
+/// of sunset, which drops it once it has seen the end of the stream.
+const EOF_DELAY: Duration = Duration::from_millis(500);
+/// Then the longest time to finish showing what was received.
+const SHOW_AT_END: Duration = Duration::from_secs(2);
 /// Rows requested for the remote pty (the width is the local terminal's).
 const PTY_ROWS: u32 = 24;
 const PTY_TERM: &str = "xterm-256color";
@@ -201,19 +211,48 @@ async fn session<T: Read + Write>(
         pump(&mut t, &mut io, target, &note).await
     };
 
-    let (mut rsock, mut wsock) = socket.split();
+    let (rsock, mut wsock) = socket.split();
+    let mut rsock = LateEof(rsock);
     let run = cli.run(&mut rsock, &mut wsock);
-    let r = match select(run, select(prog_loop, pump)).await {
-        Either::First(r) => r.map_err(Fail::Ssh),
-        Either::Second(Either::First(r)) => r,
-        Either::Second(Either::Second(r)) => r,
+    let mut pump = pin!(pump);
+    // (`let`: drops `run` and `prog_loop`, and the locks they hold.)
+    let ended = select(run, select(prog_loop, pump.as_mut())).await;
+    let (r, pumping) = match ended {
+        Either::First(r) => (r.map_err(Fail::Ssh), true),
+        Either::Second(Either::First(r)) => (r, true),
+        Either::Second(Either::Second(r)) => (r, false),
     };
+    // The connection ended while the pump may still be showing the last
+    // output on a slow terminal: let it finish.
+    if pumping
+        && session_open.get()
+        && let Ok(Err(e @ Fail::Term(_))) = with_timeout(SHOW_AT_END, pump).await
+    {
+        return Err(e);
+    }
     // A closed connection after a normal exit is not an error.
     match (r, note.get()) {
         // We already know why it ended (exit status, escape, auth failure...).
         (Err(Fail::Ssh(_)), n) if !matches!(n, Note::None) => Ok(n),
         (Err(e), _) => Err(e),
         (Ok(()), n) => Ok(n),
+    }
+}
+
+/// Socket reader that reports the end of the stream a little late.
+struct LateEof<R>(R);
+
+impl<R: ErrorType> ErrorType for LateEof<R> {
+    type Error = R::Error;
+}
+
+impl<R: Read> Read for LateEof<R> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, R::Error> {
+        let n = self.0.read(buf).await?;
+        if n == 0 && !buf.is_empty() {
+            Timer::after(EOF_DELAY).await;
+        }
+        Ok(n)
     }
 }
 
@@ -250,6 +289,9 @@ async fn ask_password<T: Read + Write>(
 
 /// Copy data between the terminal and the session channel until either side
 /// closes or the user presses the escape key.
+///
+/// Keys go through a queue, so remote output is still read while they wait
+/// for the SSH window: the packet that opens the window may be behind it.
 async fn pump<T: Read + Write>(
     t: &mut Term<'_, T>,
     io: &mut ChanInOut<'_>,
@@ -261,16 +303,45 @@ async fn pump<T: Read + Write>(
         .map_err(Fail::Term)?;
     let mut from_term = [0u8; 256];
     let mut from_remote = [0u8; 512];
+    let mut queue = Deque::<u8, TO_REMOTE_QUEUE>::new();
+    // A second handle of the channel, to read and write at the same time.
+    let mut tx = io.clone();
     loop {
+        let room = TO_REMOTE_QUEUE - queue.len();
+        let (front, _) = queue.as_slices();
         // Through `Term` (not `t.io`): keys typed ahead of the session come first.
-        match select(Read::read(t, &mut from_term), io.read(&mut from_remote)).await {
-            Either::First(r) => {
+        let term_read = async {
+            if room == 0 {
+                core::future::pending().await
+            } else {
+                Read::read(t, &mut from_term[..room.min(256)]).await
+            }
+        };
+        let send = async {
+            if front.is_empty() {
+                core::future::pending().await
+            } else {
+                tx.write(front).await
+            }
+        };
+        // Sending comes before reading, so keys (Ctrl-C) get through while
+        // the remote side floods the terminal.
+        match select3(term_read, send, io.read(&mut from_remote)).await {
+            Either3::First(r) => {
                 let n = r.map_err(Fail::Term)?;
-                if n == 0 {
-                    return Ok(());
-                }
                 let (data, escaped) = split_escape(&from_term[..n]);
-                if !data.is_empty() && io.write_all(data).await.is_err() {
+                for &b in data {
+                    let _ = queue.push_back(b); // room was checked
+                }
+                if n == 0 || escaped {
+                    let _ = with_timeout(DRAIN_AT_END, async {
+                        let (a, b) = queue.as_slices();
+                        tx.write_all(a).await?;
+                        tx.write_all(b).await
+                    })
+                    .await;
+                }
+                if n == 0 {
                     return Ok(());
                 }
                 if escaped {
@@ -282,7 +353,15 @@ async fn pump<T: Read + Write>(
                     return Ok(());
                 }
             }
-            Either::Second(r) => match r {
+            Either3::Second(r) => match r {
+                Ok(n) => {
+                    for _ in 0..n {
+                        queue.pop_front();
+                    }
+                }
+                Err(_) => return Ok(()), // remote closed the channel
+            },
+            Either3::Third(r) => match r {
                 Ok(n) if n > 0 => t.raw(&from_remote[..n]).await.map_err(Fail::Term)?,
                 _ => return Ok(()), // remote closed the channel
             },
