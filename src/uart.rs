@@ -2,7 +2,7 @@
 
 use core::cell::RefCell;
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, select};
 use embassy_stm32::pac;
 use embassy_stm32::usart::{self, BufferedUart, DataBits, Parity, StopBits};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
@@ -207,6 +207,12 @@ const TO_UART_QUEUE: usize = 512;
 /// Longest wait at the end of a bridge for queued output to be sent.
 const DRAIN_AT_END: Duration = Duration::from_millis(500);
 
+/// What the UART side of a bridge did.
+enum UartIo {
+    Read(Result<usize, usart::Error>),
+    Written(Result<usize, usart::Error>),
+}
+
 /// Copy bytes both ways between `term` and the UART until the escape key
 /// or EOF on the terminal side. Errors on `term` are returned.
 ///
@@ -226,6 +232,11 @@ pub async fn bridge<T: Read + Write>(
     let mut from_term = [0u8; 256];
     let mut from_uart = [0u8; 256];
     let mut queue = Deque::<u8, TO_UART_QUEUE>::new();
+    // `select` polls in order and takes the first that is ready. A device
+    // sending faster than `term` can show always has data ready, so after
+    // each read the UART output goes first: otherwise a Ctrl-C meant to
+    // stop the flood would never be sent.
+    let mut write_first = false;
 
     // Drop whatever arrived while nobody was listening (bounded, in case the
     // device is continuously transmitting).
@@ -254,8 +265,21 @@ pub async fn bridge<T: Read + Write>(
                 tx.write(front).await
             }
         };
-        match select3(term_read, rx.read(&mut from_uart), uart_write).await {
-            Either3::First(r) => {
+        let uart_io = async {
+            if write_first {
+                match select(uart_write, rx.read(&mut from_uart)).await {
+                    Either::First(r) => UartIo::Written(r),
+                    Either::Second(r) => UartIo::Read(r),
+                }
+            } else {
+                match select(rx.read(&mut from_uart), uart_write).await {
+                    Either::First(r) => UartIo::Read(r),
+                    Either::Second(r) => UartIo::Written(r),
+                }
+            }
+        };
+        match select(term_read, uart_io).await {
+            Either::First(r) => {
                 let n = r?;
                 if n == 0 {
                     break End::Eof;
@@ -268,7 +292,8 @@ pub async fn bridge<T: Read + Write>(
                     break End::Escape { unused: n - data.len() - 1 };
                 }
             }
-            Either3::Second(r) => {
+            Either::Second(UartIo::Read(r)) => {
+                write_first = true;
                 if let Ok(n) = r {
                     for b in &mut from_uart[..n] {
                         *b &= mask;
@@ -277,7 +302,8 @@ pub async fn bridge<T: Read + Write>(
                     stats.from_uart += n as u64;
                 }
             }
-            Either3::Third(r) => {
+            Either::Second(UartIo::Written(r)) => {
+                write_first = false;
                 if let Ok(n) = r {
                     for _ in 0..n {
                         queue.pop_front();

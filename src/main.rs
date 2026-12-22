@@ -46,6 +46,24 @@ use static_cell::StaticCell;
 use crate::ctx::{Ctx, MAX_SESSIONS};
 use crate::uart::{LineConfig, Port};
 
+/// Panics (panic-probe ends in `udf`) and bus faults end up here. Restart,
+/// so that a board without anyone near it comes back; with a debugger
+/// attached, stay here for it to look at.
+///
+/// No logging: the fault may have hit inside defmt, and a second fault in
+/// this handler would lock up the core.
+#[cortex_m_rt::exception(trampoline = false)]
+unsafe fn HardFault() -> ! {
+    if cortex_m::peripheral::DCB::is_debugger_attached() {
+        loop {
+            cortex_m::asm::nop();
+        }
+    }
+    // About a second at 400 MHz: no tight reset loop if it faults at boot.
+    cortex_m::asm::delay(400_000_000);
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
 bind_interrupts!(struct Irqs {
     ETH => eth::InterruptHandler;
     HASH_RNG => embassy_stm32::rng::InterruptHandler<RNG>;
