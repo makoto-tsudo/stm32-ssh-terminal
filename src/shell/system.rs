@@ -9,7 +9,7 @@ use term_core::serial::{ArgError, BAUD_MAX, BAUD_MIN};
 use super::{Display, Flow, Term, Uptime, Who, net};
 use crate::ctx::{Ctx, DRAIN_DELAY, MAX_SESSIONS};
 use crate::keyboard::Layout;
-use crate::local;
+use crate::local::{self, LcdState};
 use crate::uart::{self, End, ESCAPE_NAME, OpenError, Owner, Stats};
 
 pub(super) async fn cmd_status<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx) -> Result<(), T::Error> {
@@ -136,7 +136,11 @@ pub(super) async fn cmd_kbd<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, arg: Optio
 }
 
 pub(super) async fn cmd_lcd<T: Write>(t: &mut Term<'_, T>) -> Result<(), T::Error> {
-    let state = if local::lcd_ok() { "detected, 800x480, 100x30 text" } else { "not detected (check wiring)" };
+    let state = match local::lcd_state() {
+        LcdState::Ok => "detected, 800x480, 100x30 text",
+        LcdState::Absent => "not detected at boot (check wiring, then reboot)",
+        LcdState::Lost => "stopped answering (check wiring and power; retrying)",
+    };
     out!(t, "RA8875 {}\n", state);
     let f = local::font();
     out!(t, "font   {} full-width + {} half-width glyphs\n", f.wide_len(), f.narrow_len());

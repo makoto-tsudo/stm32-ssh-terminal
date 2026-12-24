@@ -82,6 +82,14 @@ const P1DCR: u8 = 0x8B;
 const MCLR: u8 = 0x8E;
 const GPIOX: u8 = 0xC7;
 
+/// Contents of register 0x00.
+const CHIP_ID: u8 = 0x75;
+/// Status polls (about 6 us each) before a wait counts as timed out.
+const WAIT_POLLS: u32 = 1000;
+/// Timeouts in a row after which a controller that still shows its ID is
+/// given up as well.
+const MAX_TIMEOUTS: u8 = 8;
+
 /// RGB565 split into the RA8875 colour register fields (R 0-31, G 0-63, B 0-31).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -89,35 +97,61 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 pub struct Ra8875 {
     spi: Spi<'static, Blocking, Master>,
     cs: Output<'static>,
+    reset: Output<'static>,
     fg: Option<Rgb>,
     bg: Option<Rgb>,
     text_mode: bool,
+    /// `init` ran to its end (it can be cancelled half way).
+    ready: bool,
+    /// The controller stopped answering: transfers are skipped, so that
+    /// drawing costs no time (every wait would run into its timeout, and
+    /// they block all tasks).
+    failed: bool,
+    /// Waits timed out in a row.
+    timeouts: u8,
 }
 
 #[derive(defmt::Format)]
 pub enum InitError {
     NotFound(u8),
+    Timeout,
 }
 
 impl Ra8875 {
-    /// Reset (hardware pulse on `reset`, then software reset) and initialise
-    /// the controller; leaves it in text mode with the screen cleared to
-    /// `bg`. `reset` may be left unconnected on modules without a reset pin.
-    pub async fn init(
-        mut spi: Spi<'static, Blocking, Master>,
-        cs: Output<'static>,
-        mut reset: Output<'static>,
-        bg: Rgb,
-    ) -> Result<Self, InitError> {
-        set_freq(&mut spi, SPI_INIT_HZ);
-        reset.set_low();
+    /// `reset` may be left unconnected on modules without a reset pin.
+    pub fn new(spi: Spi<'static, Blocking, Master>, cs: Output<'static>, reset: Output<'static>) -> Self {
+        Self { spi, cs, reset, fg: None, bg: None, text_mode: false, ready: false, failed: false, timeouts: 0 }
+    }
+
+    /// Whether it is initialised and has not stopped answering.
+    pub fn usable(&self) -> bool {
+        self.ready && !self.failed
+    }
+
+    /// Check that the controller is still there. (A second try, in case
+    /// noise hit the first.)
+    pub fn responds(&mut self) -> bool {
+        self.usable() && (self.read_reg(0x00) == CHIP_ID || self.read_reg(0x00) == CHIP_ID)
+    }
+
+    /// Reset (hardware pulse, then software reset) and initialise the
+    /// controller; leaves it in text mode, scroll offset 0, with the
+    /// screen cleared to `bg`. Also brings back one that had failed.
+    pub async fn init(&mut self, bg: Rgb) -> Result<(), InitError> {
+        let d = self;
+        d.ready = false;
+        d.failed = false;
+        d.timeouts = 0;
+        (d.fg, d.bg, d.text_mode) = (None, None, false);
+
+        set_freq(&mut d.spi, SPI_INIT_HZ);
+        d.reset.set_low();
         Timer::after_millis(100).await;
-        reset.set_high();
+        d.reset.set_high();
         Timer::after_millis(100).await;
 
-        let mut d = Self { spi, cs, fg: None, bg: None, text_mode: false };
         let id = d.read_reg(0x00);
-        if id != 0x75 {
+        if id != CHIP_ID {
             return Err(InitError::NotFound(id));
         }
 
@@ -182,8 +216,12 @@ impl Ra8875 {
         d.write_reg(FLDR, 0x00);
 
         d.clear(bg);
+        if d.failed {
+            return Err(InitError::Timeout);
+        }
+        d.ready = true;
         info!("RA8875 ready ({}x{} text)", WIDTH / CELL_W, HEIGHT / CELL_H);
-        Ok(d)
+        Ok(())
     }
 
     /// Clear the whole display memory to `bg`.
@@ -245,12 +283,7 @@ impl Ra8875 {
 
     /// Wait until a BTE operation has finished (status bit 6).
     fn wait_bte(&mut self) {
-        for _ in 0..1000 {
-            if self.status() & 0x40 == 0 {
-                return;
-            }
-        }
-        warn!("RA8875 BTE timeout");
+        self.wait_status(0x40);
     }
 
     fn set_fg(&mut self, c: Rgb) {
@@ -273,7 +306,11 @@ impl Ra8875 {
 
     // ---- low level -------------------------------------------------------
 
+    /// Reads as 0 ("not busy") once the controller has failed.
     fn xfer(&mut self, prefix: u8, byte: u8) -> u8 {
+        if self.failed {
+            return 0;
+        }
         let mut buf = [prefix, byte];
         self.cs.set_low();
         let _ = self.spi.blocking_transfer_in_place(&mut buf);
@@ -311,12 +348,25 @@ impl Ra8875 {
 
     /// Wait until the memory write (font draw) has finished.
     fn wait_busy(&mut self) {
-        for _ in 0..1000 {
-            if self.status() & 0x80 == 0 {
+        self.wait_status(0x80);
+    }
+
+    /// Wait until the `busy` bit of the status is clear.
+    fn wait_status(&mut self, busy: u8) {
+        for _ in 0..WAIT_POLLS {
+            if self.status() & busy == 0 {
+                self.timeouts = 0;
                 return;
             }
         }
-        warn!("RA8875 busy timeout");
+        warn!("RA8875 busy timeout (status bit {=u8:#x})", busy);
+        self.timeouts += 1;
+        if self.timeouts >= MAX_TIMEOUTS || self.read_reg(0x00) != CHIP_ID {
+            self.failed = true;
+        } else {
+            // Slow but there: go on with the memory write.
+            self.command(MRWC);
+        }
     }
 
     fn wait_reg(&mut self, reg: u8, mask: u8, timeout: Duration) {
@@ -324,6 +374,7 @@ impl Ra8875 {
         while self.read_reg(reg) & mask != 0 {
             if start.elapsed() > timeout {
                 warn!("RA8875 reg {=u8:#x} timeout", reg);
+                self.failed = true;
                 return;
             }
             block_for(Duration::from_micros(100));

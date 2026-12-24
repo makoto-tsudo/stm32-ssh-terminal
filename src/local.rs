@@ -48,6 +48,9 @@ const LATIN1_FROM_FONT: bool = false;
 /// redraw the whole screen instead (slower) if scrolling looks wrong.
 const HW_SCROLL: bool = true;
 
+/// How often to check that the LCD is there, and to try to get it back.
+const LCD_CHECK: Duration = Duration::from_secs(3);
+
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 const REPEAT_RATE: Duration = Duration::from_millis(33);
 
@@ -71,6 +74,8 @@ fn push_input(bytes: &[u8]) {
     }
 }
 
+/// The RA8875 answered at boot / answers now.
+static LCD_FOUND: AtomicBool = AtomicBool::new(false);
 static LCD_OK: AtomicBool = AtomicBool::new(false);
 static KBD_REPORTS: AtomicU32 = AtomicU32::new(0);
 static KBD_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -83,9 +88,21 @@ fn app_cursor() -> bool {
     APP_CURSOR.load(Ordering::Relaxed)
 }
 
-/// Whether the RA8875 was found at boot.
-pub fn lcd_ok() -> bool {
-    LCD_OK.load(Ordering::Relaxed)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LcdState {
+    /// Not found at boot: not used until the next restart.
+    Absent,
+    Ok,
+    /// Stopped answering; tried again every `LCD_CHECK`.
+    Lost,
+}
+
+pub fn lcd_state() -> LcdState {
+    match (LCD_FOUND.load(Ordering::Relaxed), LCD_OK.load(Ordering::Relaxed)) {
+        (false, _) => LcdState::Absent,
+        (true, true) => LcdState::Ok,
+        (true, false) => LcdState::Lost,
+    }
 }
 
 /// Keyboard input counters since boot.
@@ -149,11 +166,48 @@ pub struct LocalTty {
     /// Cell where the cursor block is currently drawn.
     cursor_drawn: Option<(usize, usize)>,
     font: Font<'static>,
+    /// Next `check_lcd`.
+    check_at: Instant,
+    /// The LCD is back, but not all of the screen is drawn yet.
+    redraw: bool,
 }
+
+/// Screen colour after `Ra8875::init`, the same as after `Vt::new`.
+const LCD_BG: Rgb = PALETTE[vt::DEFAULT_BG as usize];
 
 impl LocalTty {
     fn new(lcd: Ra8875) -> Self {
-        Self { vt: Vt::new(), lcd, top: 0, cursor_drawn: None, font: font() }
+        Self {
+            vt: Vt::new(),
+            lcd,
+            top: 0,
+            cursor_drawn: None,
+            font: font(),
+            check_at: Instant::now() + LCD_CHECK,
+            redraw: false,
+        }
+    }
+
+    /// If the LCD no longer answers (cable, power), try to initialise it
+    /// again. The emulator keeps running meanwhile, so the screen comes
+    /// back with its current contents.
+    async fn check_lcd(&mut self) {
+        self.check_at = Instant::now() + LCD_CHECK;
+        if self.lcd.responds() {
+            return;
+        }
+        if LCD_OK.swap(false, Ordering::Relaxed) {
+            warn!("RA8875 stopped answering; trying again every {} s", LCD_CHECK.as_secs());
+        }
+        if self.lcd.init(LCD_BG).await.is_ok() {
+            // Everything is drawn anew, from scroll offset 0.
+            self.top = 0;
+            self.cursor_drawn = None;
+            self.vt.take_scrolled();
+            self.vt.mark_all_dirty();
+            self.redraw = true;
+            LCD_OK.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Bring the LCD up to date with the emulator.
@@ -163,6 +217,9 @@ impl LocalTty {
     /// second. So give the other tasks a turn after every row.
     async fn render(&mut self) {
         let scrolled = self.vt.take_scrolled();
+        if !self.lcd.usable() {
+            return; // `check_lcd` has everything drawn once it is back
+        }
         if scrolled > 0 {
             if HW_SCROLL {
                 self.top = (self.top + scrolled) % ROWS;
@@ -193,6 +250,7 @@ impl LocalTty {
             self.draw_cells(r, c, c + 1, true);
             self.cursor_drawn = Some((r, c));
         }
+        self.redraw = false;
     }
 
     /// Draw cells [from, to) of a logical row: runs of Latin-1 cells with the
@@ -229,6 +287,9 @@ impl Write for LocalTty {
             push_input(&self.vt.replies);
             self.vt.replies.clear();
         }
+        if Instant::now() >= self.check_at {
+            self.check_lcd().await;
+        }
         self.render().await;
         Ok(buf.len())
     }
@@ -240,7 +301,16 @@ impl Write for LocalTty {
 
 impl Read for LocalTty {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Infallible> {
-        Ok(INPUT.read(buf).await)
+        loop {
+            // (Again if this read was cancelled while drawing.)
+            if self.redraw {
+                self.render().await;
+            }
+            match select(INPUT.read(buf), Timer::at(self.check_at)).await {
+                Either::First(n) => return Ok(n),
+                Either::Second(()) => self.check_lcd().await,
+            }
+        }
     }
 }
 
@@ -251,15 +321,14 @@ pub async fn lcd_task(
     cs: Output<'static>,
     reset: Output<'static>,
 ) -> ! {
-    let lcd = match Ra8875::init(spi, cs, reset, PALETTE[usize::from(vt::DEFAULT_BG)]).await {
-        Ok(l) => l,
-        Err(e) => {
-            warn!("RA8875 not found ({:?}); local terminal disabled", e);
-            loop {
-                Timer::after_secs(3600).await;
-            }
+    let mut lcd = Ra8875::new(spi, cs, reset);
+    if let Err(e) = lcd.init(LCD_BG).await {
+        warn!("RA8875 not found ({:?}); local terminal disabled", e);
+        loop {
+            Timer::after_secs(3600).await;
         }
-    };
+    }
+    LCD_FOUND.store(true, Ordering::Relaxed);
     LCD_OK.store(true, Ordering::Relaxed);
     let mut tty = LocalTty::new(lcd);
     loop {
