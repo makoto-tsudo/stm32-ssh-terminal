@@ -59,6 +59,30 @@ impl StaticIp {
         let host = u32::from(a) & !Self::mask(self.prefix);
         host == 0 || host == !Self::mask(self.prefix)
     }
+
+    /// The broadcast address of this subnet, or 255.255.255.255.
+    pub fn is_broadcast(&self, a: Ipv4Addr) -> bool {
+        let host = !Self::mask(self.prefix);
+        a.is_broadcast() || (self.prefix <= 30 && self.same_subnet(a) && u32::from(a) & host == host)
+    }
+
+    /// Can a packet to the single host `to` be sent with these settings?
+    pub fn check_destination(&self, to: Ipv4Addr) -> Result<(), &'static str> {
+        if !usable_host(to) {
+            return Err("not a host address");
+        }
+        if to == self.addr {
+            return Err("this is the board's own address");
+        }
+        if self.same_subnet(to) {
+            if self.is_subnet_edge(to) {
+                return Err("network or broadcast address");
+            }
+        } else if self.gateway.is_none() {
+            return Err("no route (outside the subnet, and no gateway is set)");
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for StaticIp {

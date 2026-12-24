@@ -55,3 +55,21 @@ fn gateway_cannot_be_network_or_broadcast() {
     assert!(p("192.168.1.50/24 gw 192.168.1.1").is_ok());
     assert!(p("10.0.0.1/31 gw 10.0.0.0").is_ok()); // /31 has no network address
 }
+
+#[test]
+fn destinations() {
+    let check = |cfg: &str, to: &str| parse(cfg.split_whitespace()).unwrap().check_destination(to.parse().unwrap());
+    let lan = "192.168.1.50/24";
+    assert!(check(lan, "192.168.1.1").is_ok());
+    for bad in ["192.168.1.50", "192.168.1.0", "192.168.1.255", "0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255"] {
+        assert!(check(lan, bad).is_err(), "{bad}");
+    }
+    // Outside the subnet: only through a gateway.
+    assert!(check(lan, "8.8.8.8").is_err());
+    assert!(check("192.168.1.50/24 gw 192.168.1.1", "8.8.8.8").is_ok());
+    let broadcast = |a: &str| parse(lan.split_whitespace()).unwrap().is_broadcast(a.parse().unwrap());
+    assert!(broadcast("192.168.1.255") && broadcast("255.255.255.255"));
+    assert!(!broadcast("192.168.1.0") && !broadcast("192.168.2.255"));
+    // A /31 has no network or broadcast address.
+    assert!(check("10.0.0.0/31", "10.0.0.1").is_ok());
+}

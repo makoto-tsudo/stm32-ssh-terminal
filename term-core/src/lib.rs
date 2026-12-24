@@ -7,10 +7,13 @@
 
 pub mod ch9350;
 pub mod codec;
+pub mod dns;
 pub mod jfont;
 pub mod keyboard;
 pub mod lineedit;
+pub mod ncargs;
 pub mod netcfg;
+pub mod ping;
 pub mod render;
 pub mod reset;
 pub mod serial;

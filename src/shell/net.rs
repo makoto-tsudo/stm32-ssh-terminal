@@ -1,19 +1,84 @@
-//! Network and time commands: net, ip, hostname, date, ntp, tz.
+//! Network and time commands: net, ip, hostname, date, ntp, tz; and what
+//! `ping`, `nslookup` and `nc` share.
 
+use core::net::Ipv4Addr;
+
+use embassy_futures::select::{Either, select};
+use embassy_net::IpAddress;
 use embassy_time::{Instant, Timer};
-use embedded_io_async::Write;
-use heapless::String;
+use embedded_io_async::{Read, Write};
+use heapless::{String, Vec};
 
 use super::{Display, Term};
 use crate::clock;
 use crate::config::HOST_MAX;
 use crate::ctx::{Ctx, NetChange, hostname, net_is_static};
-use crate::netcfg;
+use crate::netcfg::{self, StaticIp};
 use crate::sntp;
 
 /// Longest `ntp sync` wait: DNS + 3 tries of 3 s, with margin.
 const NTP_SYNC_WAIT_S: u64 = 20;
 const NTP_SYNC_POLL_MS: u64 = 200;
+
+/// Run `f` until it is done, or until Ctrl-C (None).
+pub(super) async fn or_interrupt<T: Read, R>(
+    t: &mut Term<'_, T>,
+    f: impl Future<Output = R>,
+) -> Result<Option<R>, T::Error> {
+    match select(t.wait_interrupt(), f).await {
+        Either::First(r) => r.map(|()| None),
+        Either::Second(v) => Ok(Some(v)),
+    }
+}
+
+pub(super) struct Destination {
+    pub addr: Ipv4Addr,
+    /// All hosts of the subnet.
+    pub broadcast: bool,
+}
+
+/// The address of `host`, if packets can be sent there; otherwise prints
+/// why not, as `cmd`, and returns None.
+pub(super) async fn find_host<T: Read + Write>(
+    t: &mut Term<'_, T>,
+    ctx: &Ctx,
+    cmd: &str,
+    host: &str,
+    broadcast_ok: bool,
+) -> Result<Option<Destination>, T::Error> {
+    if ctx.stack.config_v4().is_none() {
+        out!(t, "{}: the network is not up (see 'net')\n", cmd);
+        return Ok(None);
+    }
+    let Some(found) = or_interrupt(t, ctx.resolve(host)).await? else {
+        out!(t, "^C\n");
+        return Ok(None);
+    };
+    // (Only IPv4 is enabled, so `Some` is always an IPv4 address.)
+    let Some(IpAddress::Ipv4(addr)) = found else {
+        out!(t, "{}: could not resolve hostname {}\n", cmd, host);
+        return Ok(None);
+    };
+    // Read after the wait above: it may have changed.
+    let Some(net) = ctx.stack.config_v4() else {
+        out!(t, "{}: the network is not up (see 'net')\n", cmd);
+        return Ok(None);
+    };
+    let net = StaticIp {
+        addr: net.address.address(),
+        prefix: net.address.prefix_len(),
+        gateway: net.gateway,
+        dns: Vec::new(),
+    };
+    let broadcast = net.is_broadcast(addr);
+    if !(broadcast && broadcast_ok)
+        && let Err(e) = net.check_destination(addr)
+    {
+        out!(t, "{}: {}: {}\n", cmd, addr, e);
+        return Ok(None);
+    }
+    Ok(Some(Destination { addr, broadcast }))
+}
 
 pub(super) async fn print_net<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx) -> Result<(), T::Error> {
     let m = ctx.mac;

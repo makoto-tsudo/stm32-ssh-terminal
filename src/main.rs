@@ -106,9 +106,9 @@ fn advertise_100_full(device: &mut Device) {
     sma.smi_write(addr, BCR, BCR_100M | BCR_AUTONEG | BCR_RESTART_AUTONEG);
 }
 
-/// DHCP + DNS + SSH sessions + SSH client + NTP (UDP) + spare.
-/// Sockets in use at most: DNS 1 + DHCP 1 + SSH server 2 + `ssh` clients
-/// 4 (two SSH sessions, console, LCD) + NTP 1 = 9, plus one spare.
+/// DHCP + DNS + SSH sessions + SSH client, ping, nslookup or nc + NTP (UDP) + spare.
+/// Sockets in use at most: DNS 1 + DHCP 1 + SSH server 2 + one of these
+/// commands in each of 4 shells (two SSH sessions, console, LCD) + NTP 1 = 9, plus one spare.
 /// Running out panics inside smoltcp.
 const SOCKETS: usize = 10;
 

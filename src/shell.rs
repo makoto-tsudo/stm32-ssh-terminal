@@ -2,8 +2,9 @@
 //!
 //! Generic over `embedded_io_async::{Read, Write}`: used for SSH sessions,
 //! the local console on the ST-LINK VCP (USART3) and the LCD terminal.
-//! Commands are grouped in `shell/net.rs`, `shell/auth.rs` and
-//! `shell/system.rs`; line editing itself is in `term_core::lineedit`.
+//! Commands are grouped in `shell/net.rs`, `shell/ping.rs`,
+//! `shell/dns.rs`, `shell/nc.rs`, `shell/auth.rs` and `shell/system.rs`;
+//! line editing itself is in `term_core::lineedit`.
 
 use core::fmt::{self, Write as _};
 
@@ -22,7 +23,10 @@ macro_rules! out {
 }
 
 mod auth;
+mod dns;
+mod nc;
 mod net;
+mod ping;
 mod system;
 
 /// Who is running the shell: login name, terminal (`ssh0`, `console`) and
@@ -65,6 +69,7 @@ const LOGIN_NAME_MAX: usize = 32;
 const LOGIN_FAIL_DELAY_S: u64 = 2;
 /// Input read ahead from the terminal.
 const IN_BUF: usize = 64;
+const CTRL_C: u8 = 0x03;
 
 enum Flow {
     Continue,
@@ -141,17 +146,62 @@ impl<T: Read> Term<'_, T> {
                 self.view = View::new(cols);
                 return Ok(());
             }
-            // Make room at the end of the buffer for more input.
-            self.inbuf.copy_within(self.in_pos..self.in_len, 0);
-            self.in_len -= self.in_pos;
-            self.in_pos = 0;
-            if self.in_len == IN_BUF {
+            if !self.make_room() {
                 return Ok(());
             }
             match with_deadline(deadline, self.io.read(&mut self.inbuf[self.in_len..])).await {
                 Ok(Ok(n)) if n > 0 => self.in_len += n,
                 Ok(Err(e)) => return Err(e),
                 _ => return Ok(()), // timeout or EOF (seen again by the next read)
+            }
+        }
+    }
+
+    /// Make room at the end of the buffer for more input. False if the
+    /// buffer is full of unread input.
+    fn make_room(&mut self) -> bool {
+        self.inbuf.copy_within(self.in_pos..self.in_len, 0);
+        self.in_len -= self.in_pos;
+        self.in_pos = 0;
+        self.in_len < IN_BUF
+    }
+
+    /// The input buffer is full of unread input.
+    fn is_full(&self) -> bool {
+        self.in_len - self.in_pos == IN_BUF
+    }
+
+    /// Wait for Ctrl-C (on a terminal) while a command runs. It takes
+    /// everything typed before it along; without it, the input stays for
+    /// the next command (and once the buffer is full, Ctrl-C is not seen
+    /// any more: see `wait_interrupt_or_full`).
+    /// May be dropped at any time. After EOF it waits forever: a command
+    /// run as `ssh board cmd < /dev/null` goes on.
+    async fn wait_interrupt(&mut self) -> Result<(), T::Error> {
+        self.wait_interrupt_or_full().await?;
+        if self.is_full() { core::future::pending().await } else { Ok(()) }
+    }
+
+    /// Also returns when the input buffer is full (`is_full`). For waits
+    /// without an end: with input left unread, an SSH session does not
+    /// notice that its client is gone, and would keep its slot forever.
+    async fn wait_interrupt_or_full(&mut self) -> Result<(), T::Error> {
+        loop {
+            // (Without a terminal the input is data: nothing to look for.)
+            let unread = &self.inbuf[self.in_pos..self.in_len];
+            if self.crlf
+                && let Some(i) = unread.iter().position(|&b| b == CTRL_C)
+            {
+                self.in_pos += i + 1;
+                self.skip_lf = false;
+                return Ok(());
+            }
+            if !self.make_room() {
+                return Ok(());
+            }
+            match self.io.read(&mut self.inbuf[self.in_len..]).await? {
+                0 => return core::future::pending().await,
+                n => self.in_len += n,
             }
         }
     }
@@ -174,10 +224,14 @@ impl<T: Write> Term<'_, T> {
     }
 
     pub(crate) async fn write_str(&mut self, s: &str) -> Result<(), T::Error> {
+        self.write_bytes(s.as_bytes()).await
+    }
+
+    /// Text that may not be valid UTF-8, or be cut inside a character.
+    async fn write_bytes(&mut self, mut rest: &[u8]) -> Result<(), T::Error> {
         if !self.crlf {
-            return self.io.write_all(s.as_bytes()).await;
+            return self.io.write_all(rest).await;
         }
-        let mut rest = s.as_bytes();
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             self.io.write_all(&rest[..pos]).await?;
             self.io.write_all(b"\r\n").await?;
@@ -464,6 +518,16 @@ Commands:
   ip [dhcp | static ADDR/PREFIX [gw GW] [dns D1[,D2,D3]]]
                     show / set IPv4 addressing (applied now, saved)
   hostname [NAME]   show / set the hostname (applied now, saved)
+  ping [-c count] <host>
+                    check that a host answers (Ctrl-C stops)
+  nslookup <name|address> [server]
+                    ask a DNS server
+  nc [-u] [-C] <host> <port>
+                    send lines over TCP (-u: UDP; -C: end lines with CR LF)
+  nc -z <host> <port>
+                    check whether a TCP port is open
+  nc -l [-u] [-C] <port>
+                    wait for a connection (-u: for datagrams)
   uptime            time since boot
   date              current date and time
   ntp [on|off|sync|server <host>]
@@ -512,6 +576,9 @@ async fn execute<T: Read + Write>(
         "net" | "ifconfig" => net::print_net(t, ctx).await?,
         "ip" => net::cmd_ip(t, ctx, args).await?,
         "hostname" => net::cmd_hostname(t, ctx, args.next()).await?,
+        "ping" => ping::cmd_ping(t, ctx, args).await?,
+        "nslookup" => dns::cmd_nslookup(t, ctx, args).await?,
+        "nc" => nc::cmd_nc(t, ctx, args).await?,
         "uptime" => out!(t, "{}\n", Uptime(Instant::now())),
         "date" => net::print_date(t, ctx).await?,
         "ntp" => net::cmd_ntp(t, ctx, args).await?,
