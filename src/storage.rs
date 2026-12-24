@@ -203,6 +203,8 @@ impl Writer {
         let base = SECTORS[target];
         let commit = commit_record(seq, &img.hostkey, &img.settings);
 
+        // The erase stops everything for 1-2 s: have the full period for it.
+        crate::watchdog::pet();
         clear_errors();
         let r = (|| {
             self.flash.blocking_erase(base, base + SECTOR_SIZE)?;

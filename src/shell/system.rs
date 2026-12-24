@@ -16,6 +16,7 @@ pub(super) async fn cmd_status<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx) -> Resu
     out!(t, "board     NUCLEO-H753ZI, Cortex-M7 @ 400 MHz\n");
     out!(t, "firmware  {} {}\n", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     out!(t, "uptime    {}\n", Uptime(Instant::now()));
+    out!(t, "reset     {}\n", crate::watchdog::reset_cause().as_str());
     out!(t, "time      ");
     net::print_date(t, ctx).await?;
     net::print_net(t, ctx).await?;

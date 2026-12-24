@@ -12,6 +12,7 @@ pub mod keyboard;
 pub mod lineedit;
 pub mod netcfg;
 pub mod render;
+pub mod reset;
 pub mod serial;
 pub mod settings;
 pub mod sntp;

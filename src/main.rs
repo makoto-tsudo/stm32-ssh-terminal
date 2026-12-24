@@ -25,6 +25,7 @@ mod shell;
 mod ssh;
 mod storage;
 mod uart;
+mod watchdog;
 
 use term_core::{ch9350, codec, jfont, keyboard, netcfg, sntp, vt};
 
@@ -49,7 +50,9 @@ use crate::uart::{LineConfig, Port};
 
 /// Panics (panic-probe ends in `udf`) and bus faults end up here. Restart,
 /// so that a board without anyone near it comes back; with a debugger
-/// attached, stay here for it to look at.
+/// attached, stay here for it to look at. (If it is not really there any
+/// more - probe-rs leaves the core marked as being debugged - the watchdog
+/// ends the wait. It does not count while a debugger holds the core.)
 ///
 /// No logging: the fault may have hit inside defmt, and a second fault in
 /// this handler would lock up the core.
@@ -114,10 +117,12 @@ async fn net_task(mut runner: embassy_net::Runner<'static, Device>) -> ! {
     runner.run().await
 }
 
+/// Blinks LD1 and tells the watchdog that the tasks still get their turn.
 #[embassy_executor::task]
 async fn heartbeat_task(mut led: Output<'static>) -> ! {
     loop {
         led.toggle();
+        watchdog::pet();
         Timer::after_millis(500).await;
     }
 }
@@ -194,6 +199,8 @@ async fn main(spawner: Spawner) -> ! {
     }
     let p = embassy_stm32::init(config);
     info!("stm32-ssh-terminal {} starting", env!("CARGO_PKG_VERSION"));
+    // Early, so that it also covers the rest of the start.
+    watchdog::start(p.IWDG1);
 
     // NUCLEO-H753ZI: LD1 PB0 green, LD2 PE1 yellow, LD3 PB14 red, B1 PC13.
     let led_heartbeat = Output::new(p.PB0, Level::Low, Speed::Low);
