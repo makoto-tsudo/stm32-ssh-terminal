@@ -28,10 +28,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait at the end for queued input to be sent.
 const DRAIN_AT_END: Duration = Duration::from_millis(500);
-/// How long the peer may take no data while the input queue is full.
-/// Input is not read meanwhile, so the end of the SSH session that runs
-/// this `nc` would go unnoticed.
+/// How long input may be left unread: because the peer takes no data and
+/// the queue is full, or because there is no peer yet. The end of the SSH
+/// session that runs this `nc` goes unnoticed meanwhile.
 const STALLED_AFTER: Duration = Duration::from_secs(120);
+/// On a terminal, input is read again (and dropped) after this time, to
+/// get at a Ctrl-C behind it.
+const DROP_AFTER: Duration = Duration::from_secs(5);
 /// Longest wait for room to send a datagram (none while ARP has no answer).
 const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// Without a terminal: how long after the end of the input (or the last
@@ -43,8 +46,14 @@ const LINE: usize = 256;
 type Chunk = Vec<u8, { LINE + 2 }>;
 /// TCP input waiting to be sent.
 const QUEUE: usize = 1024;
+/// Without a terminal, a peer that has finished sending may still take
+/// data: go on until there has been no input for this long.
+const INPUT_QUIET: Duration = Duration::from_secs(1);
 /// Largest datagram in one Ethernet frame.
 const DATAGRAM: usize = 1472;
+/// Without a terminal, input goes into one datagram until it pauses for
+/// this long (or the datagram is full): it arrives in small pieces.
+const GATHER: Duration = Duration::from_millis(100);
 
 pub(super) async fn cmd_nc<'a, T: Read + Write>(
     t: &mut Term<'_, T>,
@@ -98,9 +107,9 @@ impl Input {
         Self { line: Prompt::new(), crlf: args.crlf }
     }
 
-    /// Next key, or next bytes without a terminal; empty at EOF.
+    /// Next key, or up to `max` bytes without a terminal; empty at EOF.
     /// May be dropped at any time without losing input.
-    async fn read<T: Read>(t: &mut Term<'_, T>) -> Result<Chunk, T::Error> {
+    async fn read<T: Read>(t: &mut Term<'_, T>, max: usize) -> Result<Chunk, T::Error> {
         let mut c = Chunk::new();
         if t.crlf {
             if let Some(b) = t.read_byte().await? {
@@ -108,7 +117,7 @@ impl Input {
             }
         } else {
             let mut buf = [0u8; LINE];
-            let n = Read::read(t, &mut buf).await?;
+            let n = Read::read(t, &mut buf[..max.min(LINE)]).await?;
             let _ = c.extend_from_slice(&buf[..n]);
         }
         Ok(c)
@@ -190,7 +199,15 @@ async fn tcp<T: Read + Write>(
             return Ok(());
         }
     } else {
-        match select(t.wait_interrupt_or_full(), socket.accept(args.port)).await {
+        let stop = async {
+            t.wait_interrupt_or_full().await?;
+            if t.is_full() && !t.crlf {
+                // A file to send: give the peer some time to connect.
+                Timer::after(STALLED_AFTER).await;
+            }
+            Ok(())
+        };
+        match select(stop, socket.accept(args.port)).await {
             Either::First(r) => {
                 r?;
                 if t.is_full() {
@@ -215,7 +232,7 @@ async fn tcp<T: Read + Write>(
 
     let mut queue = Deque::new();
     let end = tcp_pump(t, &mut socket, args, &mut queue).await;
-    let _ = with_timeout(DRAIN_AT_END, async {
+    let drained = with_timeout(DRAIN_AT_END, async {
         let (a, b) = queue.as_slices();
         socket.write_all(a).await?;
         socket.write_all(b).await
@@ -230,9 +247,34 @@ async fn tcp<T: Read + Write>(
     let end = end?;
     if t.crlf {
         t.restore_modes().await?;
-        out!(t, "\n[{}]\n", end);
+        out!(t, "\n[{}]\n", end.as_str());
+    } else {
+        match end {
+            End::Failed(e) => out!(t, "nc: {}\n", e),
+            End::PeerClosed if !matches!(drained, Ok(Ok(()))) => {
+                out!(t, "nc: closed by the other side before all input was sent\n")
+            }
+            End::PeerClosed | End::Quit => {}
+        }
     }
     Ok(())
+}
+
+/// How a TCP connection ended.
+enum End {
+    Quit,
+    PeerClosed,
+    Failed(&'static str),
+}
+
+impl End {
+    fn as_str(&self) -> &'static str {
+        match self {
+            End::Quit => "connection closed",
+            End::PeerClosed => "closed by the other side",
+            End::Failed(e) => e,
+        }
+    }
 }
 
 /// Copy data both ways until the peer closes the connection or the user
@@ -243,29 +285,43 @@ async fn tcp_pump<T: Read + Write>(
     socket: &mut TcpSocket<'_>,
     args: &Args<'_>,
     queue: &mut Deque<u8, QUEUE>,
-) -> Result<&'static str, T::Error> {
+) -> Result<End, T::Error> {
     let mut input = Input::new(args);
     let mut buf = [0u8; 512];
     let mut eof = false;
     let mut closed = false;
-    let mut room_at = Instant::now();
+    // Without a terminal: the peer has finished sending.
+    let mut peer_done = false;
+    // Last time the peer took data, or there was room for more input.
+    let mut progress_at = Instant::now();
+    // On a terminal: input was dropped, so the rest of its line goes too.
+    let mut dropping = false;
     loop {
         if eof && !closed && queue.is_empty() {
             // Tell the peer that no more follows; its answer still can.
             socket.close();
             closed = true;
         }
+        if closed && peer_done {
+            return Ok(End::PeerClosed);
+        }
+        let room = QUEUE - queue.len() >= LINE + 2;
+        if room {
+            progress_at = Instant::now();
+        }
         let event = {
             let (mut rx, mut tx) = socket.split();
-            let room = QUEUE - queue.len() >= LINE + 2;
-            if room {
-                room_at = Instant::now();
-            }
             let (front, _) = queue.as_slices();
             // On a terminal, keys are read even after the end of the
             // input: Ctrl-C.
             let read = async {
-                if room && (!eof || t.crlf) { Input::read(t).await } else { pending().await }
+                if !t.crlf && (eof || !room) {
+                    return pending().await;
+                }
+                if !room {
+                    Timer::at(progress_at + DROP_AFTER).await;
+                }
+                Input::read(t, LINE).await
             };
             let send = async {
                 if front.is_empty() {
@@ -273,14 +329,37 @@ async fn tcp_pump<T: Read + Write>(
                 } else if room {
                     Ok(tx.write(front).await)
                 } else {
-                    with_deadline(room_at + STALLED_AFTER, tx.write(front)).await
+                    with_deadline(progress_at + STALLED_AFTER, tx.write(front)).await
+                }
+            };
+            let receive = async {
+                if !peer_done {
+                    rx.read(&mut buf).await
+                } else if front.is_empty() {
+                    Timer::after(INPUT_QUIET).await;
+                    Ok(0)
+                } else {
+                    pending().await
                 }
             };
             // Sending comes before receiving, so input gets through while
             // the peer floods the terminal.
-            select3(read, send, rx.read(&mut buf)).await
+            select3(read, send, receive).await
         };
         match event {
+            Either3::First(c) if t.crlf && (dropping || !room) => match c?.first() {
+                None | Some(&(CTRL_C | ESCAPE)) => return Ok(End::Quit),
+                Some(b) => {
+                    if !dropping {
+                        dropping = true;
+                        input.line = Prompt::new();
+                        out!(t, "\nnc: the other side takes no data: input dropped\n");
+                    }
+                    if room && matches!(b, b'\r' | b'\n') {
+                        dropping = false;
+                    }
+                }
+            },
             Either3::First(c) => match input.feed(t, c?).await? {
                 Typed::Data(d) if !eof => {
                     for b in d {
@@ -288,18 +367,20 @@ async fn tcp_pump<T: Read + Write>(
                     }
                 }
                 Typed::Eof => eof = true,
-                Typed::Quit => return Ok("connection closed"),
+                Typed::Quit => return Ok(End::Quit),
                 Typed::Data(_) | Typed::Nothing => {}
             },
             Either3::Second(Ok(Ok(n))) => {
+                progress_at = Instant::now();
                 for _ in 0..n {
                     queue.pop_front();
                 }
             }
-            Either3::Third(Ok(0)) => return Ok("closed by the other side"),
+            Either3::Third(Ok(0)) if !t.crlf && !peer_done => peer_done = true,
+            Either3::Third(Ok(0)) => return Ok(End::PeerClosed),
             Either3::Third(Ok(n)) => t.write_bytes(&buf[..n]).await?,
-            Either3::Second(Err(_)) => return Ok("the other side takes no more data"),
-            Either3::Second(Ok(Err(_))) | Either3::Third(Err(_)) => return Ok("connection lost"),
+            Either3::Second(Err(_)) => return Ok(End::Failed("the other side takes no more data")),
+            Either3::Second(Ok(Err(_))) | Either3::Third(Err(_)) => return Ok(End::Failed("connection lost")),
         }
     }
 }
@@ -334,38 +415,57 @@ async fn udp<T: Read + Write>(
     let mut buf = [0u8; DATAGRAM];
     let mut shown_sender = None;
     let mut eof = false;
-    // Set at the end of the input.
-    let mut quiet_at = None;
+    // Without a terminal: input for the next datagram.
+    let mut out = Vec::<u8, DATAGRAM>::new();
+    // Last input or received data.
+    let mut active_at = Instant::now();
     loop {
-        let read = async {
-            if eof { pending().await } else { Input::read(t).await }
+        // When to send `out`, or else to give up or finish.
+        let act_at = match (out.is_empty(), peer) {
+            (false, Some(_)) if eof || out.is_full() => Some(Instant::MIN),
+            (false, Some(_)) => Some(active_at + GATHER),
+            (false, None) if out.is_full() => Some(active_at + STALLED_AFTER),
+            // Listening goes on until the SSH client is stopped.
+            (true, _) if eof && to.is_some() => Some(active_at + UDP_QUIET),
+            _ => None,
         };
-        let quiet = async {
-            match quiet_at {
+        let act = async {
+            match act_at {
                 Some(at) => Timer::at(at).await,
                 None => pending().await,
             }
         };
-        match select3(read, socket.recv_from(&mut buf), quiet).await {
-            Either3::First(c) => match input.feed(t, c?).await? {
+        let read = async {
+            if eof || out.is_full() { pending().await } else { Input::read(t, DATAGRAM - out.len()).await }
+        };
+        match select3(act, read, socket.recv_from(&mut buf)).await {
+            Either3::First(()) => match peer {
+                _ if out.is_empty() => break,
+                Some(p) => {
+                    udp_send(t, &socket, &out, p).await?;
+                    out.clear();
+                    active_at = Instant::now();
+                }
+                None => {
+                    out!(t, "nc: too much input before a datagram came\n");
+                    break;
+                }
+            },
+            Either3::Second(c) if !t.crlf => {
+                let c = c?;
+                eof = c.is_empty();
+                let _ = out.extend_from_slice(&c); // `read` got no more than fits
+                active_at = Instant::now();
+            }
+            Either3::Second(c) => match input.feed(t, c?).await? {
                 Typed::Data(d) => match peer {
-                    Some(p) => {
-                        if !matches!(with_timeout(UDP_SEND_TIMEOUT, socket.send_to(&d, p)).await, Ok(Ok(()))) {
-                            out!(t, "nc: not sent ({} not reachable)\n", p.addr);
-                        }
-                    }
+                    Some(p) => udp_send(t, &socket, &d, p).await?,
                     None => out!(t, "nc: not sent: nobody has sent anything yet\n"),
                 },
-                Typed::Quit => break,
-                Typed::Eof if t.crlf => break,
-                Typed::Eof => {
-                    eof = true;
-                    // Listening goes on until the SSH client is stopped.
-                    quiet_at = to.as_ref().map(|_| Instant::now() + UDP_QUIET);
-                }
+                Typed::Quit | Typed::Eof => break,
                 Typed::Nothing => {}
             },
-            Either3::Second(Ok((n, meta))) => {
+            Either3::Third(Ok((n, meta))) => {
                 let sender = meta.endpoint;
                 if from_anyone {
                     if t.crlf && shown_sender != Some(sender) {
@@ -384,17 +484,29 @@ async fn udp<T: Read + Write>(
                     t.write_str("\n").await?;
                 }
                 if eof {
-                    quiet_at = quiet_at.map(|_| Instant::now() + UDP_QUIET);
+                    active_at = Instant::now();
                 }
             }
-            Either3::Second(Err(_)) => {} // longer than one frame: cannot happen
-            Either3::Third(()) => break,
+            Either3::Third(Err(_)) => {} // longer than one frame: cannot happen
         }
     }
     let _ = with_timeout(DRAIN_AT_END, socket.flush()).await;
     if t.crlf {
         t.restore_modes().await?;
         out!(t, "\n[closed]\n");
+    }
+    Ok(())
+}
+
+/// Send one datagram, or tell that it could not be sent.
+async fn udp_send<T: Read + Write>(
+    t: &mut Term<'_, T>,
+    socket: &UdpSocket<'_>,
+    data: &[u8],
+    to: IpEndpoint,
+) -> Result<(), T::Error> {
+    if !matches!(with_timeout(UDP_SEND_TIMEOUT, socket.send_to(data, to)).await, Ok(Ok(()))) {
+        out!(t, "nc: not sent ({} not reachable)\n", to.addr);
     }
     Ok(())
 }

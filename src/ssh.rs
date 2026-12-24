@@ -102,7 +102,8 @@ pub(crate) fn user_matches(user: &str) -> bool {
     ct_str_eq(user, USER)
 }
 
-/// Time the client gets to close the connection after the channel closed.
+/// Time for the last output to reach the client before the connection is
+/// cut (see the end of `app` in `session`).
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
 /// Time from TCP accept until a shell or command has started. Without it,
 /// idle connections (before login, or logged in without a session, e.g.
@@ -291,8 +292,11 @@ async fn session(
             Request::Shell => shell::run_interactive(&mut stdio, ctx, &who).await?,
             Request::Exec(cmd) => shell::run_exec(&mut stdio, ctx, &who, &cmd, pty.get()).await?,
         }
-        // Dropping the channel sends CHANNEL_CLOSE; the client then disconnects
-        // (ends `serv.run`). Give it a moment before tearing down TCP.
+        // sunset 0.6 does not tell the client that the channel is done: no
+        // CHANNEL_CLOSE on drop, and no way to send one or an exit status.
+        // So the client waits until TCP is reset after this delay, and
+        // reports a lost connection. (sunset's main branch sends both;
+        // use them once that is released.)
         drop(stdio);
         Timer::after(CLOSE_GRACE).await;
         Ok(())
