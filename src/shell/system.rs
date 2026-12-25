@@ -2,12 +2,12 @@
 
 use core::fmt::Write as _;
 
-use embassy_time::{Instant, Timer};
+use embassy_time::Instant;
 use embedded_io_async::{Read, Write};
 use term_core::serial::{ArgError, BAUD_MAX, BAUD_MIN};
 
 use super::{Display, Flow, Term, Uptime, Who, net};
-use crate::ctx::{Ctx, DRAIN_DELAY, MAX_SESSIONS};
+use crate::ctx::{Ctx, MAX_SESSIONS};
 use crate::keyboard::Layout;
 use crate::local::{self, LcdState};
 use crate::uart::{self, End, ESCAPE_NAME, OpenError, Owner, Stats};
@@ -168,7 +168,5 @@ pub(super) async fn cmd_led<T: Write>(t: &mut Term<'_, T>, ctx: &Ctx, arg: Optio
 
 pub(super) async fn cmd_reboot<T: Write>(t: &mut Term<'_, T>) -> Result<(), T::Error> {
     t.write_str("rebooting...\n").await?;
-    // Let the message go out before resetting.
-    Timer::after(DRAIN_DELAY).await;
-    cortex_m::peripheral::SCB::sys_reset();
+    crate::ctx::reboot().await
 }

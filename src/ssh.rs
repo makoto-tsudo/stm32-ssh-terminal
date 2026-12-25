@@ -4,7 +4,7 @@ use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
 
 use defmt::{Debug2Format, info, warn};
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::IpEndpoint;
 use embassy_net::tcp::TcpSocket;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -17,7 +17,7 @@ use sunset::{ChanHandle, PubKey, ServEvent};
 use sunset_async::{ProgressHolder, SSHServer};
 
 use crate::config::PASSWORD_MAX;
-use crate::ctx::{Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
+use crate::ctx::{self, Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
 use crate::duplex::Duplex;
 use crate::shell;
 
@@ -139,6 +139,14 @@ pub async fn ssh_task(ctx: &'static Ctx, slot: usize) -> ! {
             Err(e) => warn!("[ssh{}] session ended: {:?}", slot, Debug2Format(&e)),
         }
         ctx.clear_session(slot);
+
+        if ctx::rebooting() {
+            // An orderly close (FIN), so that the client ends at once. The
+            // board resets shortly: take no new connection.
+            socket.close();
+            let _ = with_timeout(FLUSH_TIMEOUT, socket.flush()).await;
+            core::future::pending::<()>().await;
+        }
 
         // Make sure the peer sees the connection go away. Bounded: if the
         // peer is gone (no ARP reply) the RST is never sent and flush()
@@ -314,10 +322,11 @@ async fn session(
         core::future::pending().await
     };
 
-    match select3(run, select(prog_loop, app), login_timeout).await {
-        Either3::First(r) => r,
-        Either3::Second(Either::First(r)) => r,
-        Either3::Second(Either::Second(r)) => r,
-        Either3::Third(r) => r,
+    match select4(run, select(prog_loop, app), login_timeout, ctx::session_close(slot)).await {
+        Either4::First(r) => r,
+        Either4::Second(Either::First(r)) => r,
+        Either4::Second(Either::Second(r)) => r,
+        Either4::Third(r) => r,
+        Either4::Fourth(()) => Ok(()),
     }
 }

@@ -213,6 +213,46 @@ pub async fn net_change_task(ctx: &'static Ctx) -> ! {
     }
 }
 
+static REBOOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// One per SSH session, as a `Signal` wakes a single task.
+static SESSION_CLOSE: [Signal<CriticalSectionRawMutex, ()>; MAX_SESSIONS] = [const { Signal::new() }; MAX_SESSIONS];
+/// The SSH sessions are being closed for a reboot.
+static REBOOTING: AtomicBool = AtomicBool::new(false);
+
+/// Restart the board. Never returns; the caller may be dropped meanwhile
+/// (its SSH session is closed first).
+pub async fn reboot() -> ! {
+    REBOOT.signal(());
+    core::future::pending().await
+}
+
+/// Completes when SSH session `slot` has to end because of a reboot.
+pub async fn session_close(slot: usize) {
+    SESSION_CLOSE[slot].wait().await
+}
+
+pub fn rebooting() -> bool {
+    REBOOTING.load(Ordering::Relaxed)
+}
+
+/// Resets the board after `reboot`. The SSH connections are closed before,
+/// or the clients would hang: they cannot tell that the board restarted.
+/// A task of its own, because this ends the session that asked for it.
+#[embassy_executor::task]
+pub async fn reboot_task() -> ! {
+    REBOOT.wait().await;
+    // Let the last output go out.
+    Timer::after(DRAIN_DELAY).await;
+    REBOOTING.store(true, Ordering::Relaxed);
+    for s in &SESSION_CLOSE {
+        s.signal(());
+    }
+    // Enough for a FIN and its ACK; do not wait for a peer that is gone.
+    Timer::after(DRAIN_DELAY).await;
+    crate::watchdog::run_after_reset();
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
 /// Record the IPv4 mode chosen at boot.
 pub fn set_net_static(on: bool) {
     NET_STATIC.store(on, Ordering::Relaxed);

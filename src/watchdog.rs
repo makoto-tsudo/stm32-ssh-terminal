@@ -23,9 +23,30 @@ const TIMEOUT_US: u32 = 10_000_000;
 /// RCC_RSR as found at boot.
 static RESET_FLAGS: AtomicU32 = AtomicU32::new(0);
 
+/// Make the core start again after a reset, instead of halting there.
+///
+/// `probe-rs run` sets the reset vector catch (DEMCR.VC_CORERESET). If it
+/// was killed, the setting outlives it, and even resets: `reboot` or the
+/// watchdog would then stop the core before its first instruction, where
+/// nothing but a power cycle helps.
+///
+/// Touches nothing but a debug setting, so it is safe in the HardFault
+/// handler too.
+pub fn run_after_reset() {
+    const VC_CORERESET: u32 = 1 << 0;
+    // SAFETY: only this debug bit is changed; nothing else in the firmware
+    // writes DEMCR.
+    unsafe {
+        (*cortex_m::peripheral::DCB::PTR).demcr.modify(|r| r & !VC_CORERESET);
+    }
+    cortex_m::asm::dsb();
+}
+
 /// Read the reset cause, then start the watchdog. Nothing but a reset
 /// stops it again.
 pub fn start(iwdg: Peri<'static, IWDG1>) {
+    // For the resets that give no warning (watchdog, reset button).
+    run_after_reset();
     let flags = pac::RCC.rsr().read().0;
     // The flags add up over resets until cleared.
     pac::RCC.rsr().modify(|w| w.set_rmvf(true));

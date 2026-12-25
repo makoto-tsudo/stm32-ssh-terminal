@@ -58,6 +58,7 @@ use crate::uart::{LineConfig, Port};
 /// this handler would lock up the core.
 #[cortex_m_rt::exception(trampoline = false)]
 unsafe fn HardFault() -> ! {
+    watchdog::run_after_reset();
     if cortex_m::peripheral::DCB::is_debugger_attached() {
         loop {
             cortex_m::asm::nop();
@@ -346,6 +347,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(unwrap!(heartbeat_task(led_heartbeat)));
     spawner.spawn(unwrap!(link_task(stack, led_link)));
     spawner.spawn(unwrap!(ctx::net_change_task(ctx)));
+    spawner.spawn(unwrap!(ctx::reboot_task()));
     for slot in 0..MAX_SESSIONS {
         spawner.spawn(unwrap!(ssh::ssh_task(ctx, slot)));
     }
