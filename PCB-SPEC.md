@@ -85,7 +85,7 @@ KiCad データで使っている主な部品です。別の部品に変える�
 |---|---|
 | RJ45（6.4） | DGKYD KRJ-CB4.2YGZNL（トランスなし、LED 2 個付き、低背型）。LCSC / JLCPCB の部品番号 C55586200、在庫の表示あり（2026-12-25 時点）。7.1 を参照 |
 | パルストランス（6.4） | Abracon ALANL100X1-DE12DT。LCSC / JLCPCB の部品番号 C6120070、在庫の表示あり（2026-12-25 時点）。LAN8742A が求める 1:1 で送受信が対称なトランスに合う。HP Auto-MDIX は実機で確認する（10 章の検査 1） |
-| USB Type-C（6.1） | GCT USB4105-GF-A |
+| USB Type-C（6.1） | GCT USB4105-GF-A-060 |
 | USB-A（6.6） | Würth 614004190021 |
 | LCD 用コネクタ（6.5） | JST S10B-PHDSS（2.0 mm ピッチ、2×5）。ケーブル側は PHDR-10VS |
 | I2S 用コネクタ（6.8） | JST S12B-PHDSS（2.0 mm ピッチ、2×6）。ケーブル側は PHDR-12VS |
