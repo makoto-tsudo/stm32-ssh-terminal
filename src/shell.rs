@@ -30,24 +30,28 @@ mod ping;
 mod system;
 
 /// Who is running the shell: login name, terminal (`ssh0`, `console`) and
-/// the terminal width the line editor assumes.
+/// the terminal size to assume.
 pub struct Who<'a> {
     pub user: &'a str,
     pub tty: &'a str,
     pub cols: usize,
+    pub rows: usize,
 }
 
-/// Terminal width assumed for SSH sessions and the serial console until
-/// the terminal answers the width query (sunset does not pass on the pty
+/// Terminal size assumed for SSH sessions and the serial console until
+/// the terminal answers the size query (sunset does not pass on the pty
 /// size). Wider terminals work too: the line editor breaks lines itself.
 pub const REMOTE_COLS: usize = 80;
-/// Ask the terminal for its width: save cursor, move far right, report
-/// the cursor position, restore.
-const WIDTH_QUERY: &[u8] = b"\x1b7\x1b[999C\x1b[6n\x1b8";
-/// How long to wait for the answer (no answer: keep the assumed width).
-const WIDTH_QUERY_WAIT: Duration = Duration::from_millis(500);
+pub const REMOTE_ROWS: usize = 24;
+/// Ask the terminal for its size: save cursor, move far down and right,
+/// report the cursor position, restore.
+const SIZE_QUERY: &[u8] = b"\x1b7\x1b[999;999H\x1b[6n\x1b8";
+/// How long to wait for the answer (no answer: keep the assumed size).
+const SIZE_QUERY_WAIT: Duration = Duration::from_millis(500);
 /// Widths outside this range are not believed.
 const WIDTH_RANGE: core::ops::RangeInclusive<usize> = 20..=1000;
+/// The same for the height.
+const HEIGHT_RANGE: core::ops::RangeInclusive<usize> = 5..=1000;
 
 /// Clear the screen and home the cursor.
 const CLEAR_SCREEN: &[u8] = b"\x1b[2J\x1b[H";
@@ -55,13 +59,13 @@ const CLEAR_SCREEN: &[u8] = b"\x1b[2J\x1b[H";
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 /// Undo terminal modes a remote program or device may have left behind
 /// (after `ssh` / `bridge`), keeping the screen and cursor position:
-/// scroll region, origin mode, alternate screen, attributes, autowrap,
+/// scroll region, origin mode, alternate screen, attributes, autowrap, insert mode,
 /// visible cursor, normal cursor and keypad keys, mouse and focus reports,
 /// bracketed paste, ASCII character set.
 ///
 /// `?1049l` comes right after a cursor save: where the alternate screen is
 /// not in use, terminals may still restore the saved cursor.
-const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[?1049l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1l\x1b>\
+const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[?1049l\x1b[0m\x1b[?7h\x1b[4l\x1b[?25h\x1b[?1l\x1b>\
     \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b(B\x0f";
 /// Login name length on the LCD login prompt.
 const LOGIN_NAME_MAX: usize = 32;
@@ -90,11 +94,12 @@ pub(crate) struct Term<'a, T> {
     in_len: usize,
     skip_lf: bool,
     view: View,
+    rows: usize,
 }
 
 impl<'a, T> Term<'a, T> {
-    pub(crate) fn new(io: &'a mut T, crlf: bool, cols: usize) -> Self {
-        Self { io, crlf, inbuf: [0; IN_BUF], in_pos: 0, in_len: 0, skip_lf: false, view: View::new(cols) }
+    pub(crate) fn new(io: &'a mut T, crlf: bool, cols: usize, rows: usize) -> Self {
+        Self { io, crlf, inbuf: [0; IN_BUF], in_pos: 0, in_len: 0, skip_lf: false, view: View::new(cols), rows }
     }
 }
 
@@ -128,22 +133,25 @@ impl<T: Read> Term<'_, T> {
         self.in_pos = self.in_pos.saturating_sub(n);
     }
 
-    /// Query the terminal width and use it for the line view. The answer
+    /// Query the terminal size; the width is for the line view. The answer
     /// is taken out of the input; keys typed meanwhile stay buffered.
-    async fn probe_width(&mut self) -> Result<(), T::Error>
+    async fn probe_size(&mut self) -> Result<(), T::Error>
     where
         T: Write,
     {
-        self.io.write_all(WIDTH_QUERY).await?;
+        self.io.write_all(SIZE_QUERY).await?;
         let _ = self.io.flush().await;
-        let deadline = Instant::now() + WIDTH_QUERY_WAIT;
+        let deadline = Instant::now() + SIZE_QUERY_WAIT;
         loop {
             let reply = find_cpr(&self.inbuf[self.in_pos..self.in_len], |c| WIDTH_RANGE.contains(&c));
-            if let Some((range, cols)) = reply {
+            if let Some((range, rows, cols)) = reply {
                 let (start, end) = (self.in_pos + range.start, self.in_pos + range.end);
                 self.inbuf.copy_within(end..self.in_len, start);
                 self.in_len -= end - start;
                 self.view = View::new(cols);
+                if HEIGHT_RANGE.contains(&rows) {
+                    self.rows = rows;
+                }
                 return Ok(());
             }
             if !self.make_room() {
@@ -255,6 +263,11 @@ impl<T: Write> Term<'_, T> {
     /// Terminal width in use (probed, or assumed).
     pub(crate) fn cols(&self) -> usize {
         self.view.cols()
+    }
+
+    /// Terminal height (probed, or assumed).
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
     }
 
     /// Text on the command line, through the line view.
@@ -411,7 +424,7 @@ async fn prompt_loop<T: Read + Write, const N: usize>(
 /// Login prompt for the local LCD terminal; runs the shell after a
 /// successful login and comes back to the prompt on logout.
 pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Result<(), T::Error> {
-    let mut t = Term::new(io, true, crate::vt::COLS);
+    let mut t = Term::new(io, true, crate::vt::COLS, crate::vt::ROWS);
     // Clear the screen only for a new login after a session, so messages
     // ("Login incorrect", "input too long", ^C) stay readable.
     let mut fresh = true;
@@ -435,7 +448,7 @@ pub async fn login_loop<T: Read + Write>(io: &mut T, ctx: &Ctx, tty: &str) -> Re
         let ok = crate::ssh::user_matches(&user) & crate::ssh::password_matches(ctx, &pw);
         pw.as_mut_str().zeroize();
         if ok {
-            let who = Who { user: &user, tty, cols: crate::vt::COLS };
+            let who = Who { user: &user, tty, cols: crate::vt::COLS, rows: crate::vt::ROWS };
             interactive(&mut t, ctx, &who).await?;
             fresh = true;
         } else {
@@ -454,21 +467,21 @@ pub async fn run_exec<T: Read + Write>(
     cmd: &str,
     pty: bool,
 ) -> Result<(), T::Error> {
-    let mut t = Term::new(io, pty, who.cols);
+    let mut t = Term::new(io, pty, who.cols, who.rows);
     let _ = execute(&mut t, ctx, who, cmd.trim()).await?;
     Ok(())
 }
 
 /// Interactive shell; key handling is described at `LineEditor`.
 pub async fn run_interactive<T: Read + Write>(io: &mut T, ctx: &Ctx, who: &Who<'_>) -> Result<(), T::Error> {
-    let mut t = Term::new(io, true, who.cols);
+    let mut t = Term::new(io, true, who.cols, who.rows);
     interactive(&mut t, ctx, who).await
 }
 
 async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<'_>) -> Result<(), T::Error> {
     let user = who.user;
 
-    t.probe_width().await?;
+    t.probe_size().await?;
     out!(t, "\nSTM32H753 SSH terminal ({})\nType 'help' for commands.\n\n", env!("CARGO_PKG_VERSION"));
     t.prompt(user).await?;
 

@@ -151,7 +151,7 @@ const CONSOLE_TX_BUF: usize = 1024;
 /// No login: physical USB access already implies SWD (full) access.
 #[embassy_executor::task]
 async fn console_task(ctx: &'static Ctx, mut uart: BufferedUart<'static>) -> ! {
-    let who = shell::Who { user: "console", tty: "console", cols: shell::REMOTE_COLS };
+    let who = shell::Who { user: "console", tty: "console", cols: shell::REMOTE_COLS, rows: shell::REMOTE_ROWS };
     // Paced: see uart::Paced (output would otherwise stall past 1 KiB).
     let mut io = uart::Paced::new(&mut uart, CONSOLE_TX_BUF);
     loop {

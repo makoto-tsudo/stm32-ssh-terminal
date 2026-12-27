@@ -97,6 +97,8 @@ pub struct Vt {
     pub app_cursor: bool,
     wrap_pending: bool,
     autowrap: bool,
+    /// IRM: characters push the rest of the line to the right.
+    insert: bool,
     origin_mode: bool,
     pen: Pen,
     saved: Saved,
@@ -118,6 +120,8 @@ pub struct Vt {
     intermediate: bool,
     /// Bit i: parameter i followed a ':' (a sub-parameter, e.g. `38:2::r:g:b`).
     sub: u16,
+    /// Last character put on the screen and its `Cell::width`, for REP.
+    last: Option<(u16, u8)>,
     utf8_need: u8,
     utf8_cp: u32,
     /// Smallest code point the current UTF-8 sequence may encode
@@ -147,6 +151,7 @@ impl Vt {
             app_cursor: false,
             wrap_pending: false,
             autowrap: true,
+            insert: false,
             origin_mode: false,
             pen: Pen::DEFAULT,
             saved: Saved { x: 0, y: 0, pen: Pen::DEFAULT },
@@ -163,6 +168,7 @@ impl Vt {
             private: 0,
             intermediate: false,
             sub: 0,
+            last: None,
             utf8_need: 0,
             utf8_cp: 0,
             utf8_min: 0,
@@ -181,6 +187,8 @@ impl Vt {
         self.cursor_visible = true;
         self.wrap_pending = false;
         self.autowrap = true;
+        self.insert = false;
+        self.last = None;
         self.origin_mode = false;
         self.top = 0;
         self.bottom = ROWS - 1;
@@ -372,12 +380,16 @@ impl Vt {
     }
 
     fn put_narrow(&mut self, ch: u16) {
+        self.last = Some((ch, NARROW));
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.autowrap {
                 self.cursor_x = 0;
                 self.linefeed();
             }
+        }
+        if self.insert {
+            self.shift_chars(1, true);
         }
         let (x, y) = (self.cursor_x, self.cursor_y);
         let cell = self.pen.cell(ch, NARROW);
@@ -400,11 +412,13 @@ impl Vt {
         }
         if let Some(ch) = compose_kana(cell.ch, mark) {
             self.set_cell(y, x, Cell { ch, ..cell });
+            self.last = Some((ch, WIDE_L));
         }
     }
 
     /// Put a two-cell character.
     fn put_wide(&mut self, cp: u16) {
+        self.last = Some((cp, WIDE_L));
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.autowrap {
@@ -423,6 +437,9 @@ impl Vt {
             } else {
                 self.cursor_x = COLS - 2;
             }
+        }
+        if self.insert {
+            self.shift_chars(2, true);
         }
         let (x, y) = (self.cursor_x, self.cursor_y);
         let left = self.pen.cell(cp, WIDE_L);
@@ -639,6 +656,24 @@ impl Vt {
             b'T' => self.scroll_down(n),
             b'P' => self.shift_chars(n, false),
             b'@' => self.shift_chars(n, true),
+            b'b' => self.repeat_last(n),
+            b'I' => {
+                for _ in 0..n.min(COLS) {
+                    self.control(b'\t');
+                }
+            }
+            b'Z' => {
+                self.wrap_pending = false;
+                for _ in 0..n.min(COLS) {
+                    self.cursor_x = self.cursor_x.saturating_sub(1) / 8 * 8;
+                }
+            }
+            b'h' | b'l' => {
+                // ANSI modes: only IRM (4).
+                if self.params[..self.nparams].contains(&4) {
+                    self.insert = f == b'h';
+                }
+            }
             b'X' => {
                 let (x, y) = (self.cursor_x, self.cursor_y);
                 self.erase(y, x, x + n);
@@ -661,6 +696,14 @@ impl Vt {
                 let _ = self.replies.extend_from_slice(b"\x1b[?1;2c");
             }
             _ => {}
+        }
+    }
+
+    /// REP: the last character `n` times more (at most a full screen).
+    fn repeat_last(&mut self, n: usize) {
+        let Some((ch, width)) = self.last else { return };
+        for _ in 0..n.min(COLS * ROWS) {
+            if width == WIDE_L { self.put_wide(ch) } else { self.put_narrow(ch) }
         }
     }
 
@@ -709,8 +752,12 @@ impl Vt {
         }
     }
 
-    /// ED: 0 = cursor to end, 1 = start to cursor, 2/3 = whole screen.
+    /// ED: 0 = cursor to end, 1 = start to cursor, 2 = whole screen.
+    /// (3 = the lines scrolled off the screen, which are not kept.)
     fn erase_display(&mut self, mode: usize) {
+        if mode > 2 {
+            return;
+        }
         self.wrap_pending = false;
         let (x, y) = (self.cursor_x, self.cursor_y);
         match mode {

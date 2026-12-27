@@ -352,3 +352,53 @@ fn leaving_the_main_screen_as_alternate_keeps_it() {
     v.feed(b"\x1b[3;7H\x1b[?1049h\x1b[9;9H\x1b7\x1b8\x1b[?1049l");
     assert_eq!((v.cursor_x, v.cursor_y), (6, 2));
 }
+
+#[test]
+fn last_character_is_repeated() {
+    let mut v = Vt::new();
+    v.feed("-\x1b[9b|\r\n\x1b(0q\x1b[3b\x1b(B|\r\n漢\x1b[2b|\r\nか\u{3099}\x1b[b|".as_bytes());
+    assert_eq!(row(&v, 0), "----------|");
+    assert_eq!(row(&v, 1), "────|");
+    assert_eq!(row(&v, 2), "漢漢漢|");
+    assert_eq!(row(&v, 3), "がが|");
+    // It wraps like typed text, and takes the current colours.
+    let mut v = Vt::new();
+    v.feed(format!("x\x1b[31m\x1b[{COLS}b").as_bytes());
+    assert_eq!((v.cursor_x, v.cursor_y, v.cell(0, 1).fg), (1, 1, 1));
+    // Nothing to repeat: ignored.
+    let mut v = Vt::new();
+    v.feed(b"x\x1bc\x1b[5b");
+    assert_eq!((row(&v, 0).as_str(), v.cursor_x), ("", 0));
+}
+
+#[test]
+fn tabs_in_both_directions() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[21G\x1b[Z");
+    assert_eq!(v.cursor_x, 16);
+    v.feed(b"\x1b[Z");
+    assert_eq!(v.cursor_x, 8);
+    v.feed(b"\x1b[9Z");
+    assert_eq!(v.cursor_x, 0);
+    v.feed(b"\x1b[2I");
+    assert_eq!(v.cursor_x, 16);
+}
+
+#[test]
+fn insert_mode_shifts_the_line() {
+    let mut v = Vt::new();
+    v.feed("abc\r\x1b[4hX漢\x1b[4lY".as_bytes());
+    assert_eq!(row(&v, 0), "X漢Ybc");
+    // A character pushed over the edge is gone, and the line does not wrap.
+    v.feed(format!("\x1b[2;{COLS}Hz\x1b[2;1H\x1b[4hq").as_bytes());
+    assert_eq!((row(&v, 1).as_str(), row(&v, 2).as_str()), ("q", ""));
+    v.feed(b"\x1bcab\rX");
+    assert_eq!(row(&v, 0), "Xb");
+}
+
+#[test]
+fn erasing_the_scrollback_keeps_the_screen() {
+    let mut v = Vt::new();
+    v.feed(b"text\x1b[3J");
+    assert_eq!(row(&v, 0), "text");
+}

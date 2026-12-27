@@ -295,7 +295,7 @@ async fn session(
         let name = user.borrow().clone();
         let mut tty = String::<8>::new();
         let _ = write!(tty, "ssh{}", slot);
-        let who = shell::Who { user: &name, tty: &tty, cols: shell::REMOTE_COLS };
+        let who = shell::Who { user: &name, tty: &tty, cols: shell::REMOTE_COLS, rows: shell::REMOTE_ROWS };
         match req {
             Request::Shell => shell::run_interactive(&mut stdio, ctx, &who).await?,
             Request::Exec(cmd) => shell::run_exec(&mut stdio, ctx, &who, &cmd, pty.get()).await?,

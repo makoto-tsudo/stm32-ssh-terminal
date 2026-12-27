@@ -38,8 +38,6 @@ const DRAIN_AT_END: Duration = Duration::from_millis(500);
 const EOF_DELAY: Duration = Duration::from_millis(500);
 /// Then the longest time to finish showing what was received.
 const SHOW_AT_END: Duration = Duration::from_secs(2);
-/// Rows requested for the remote pty (the width is the local terminal's).
-const PTY_ROWS: u32 = 24;
 const PTY_TERM: &str = "xterm-256color";
 
 enum Fail<E> {
@@ -118,7 +116,7 @@ async fn session<T: Read + Write>(
 
     // The terminal is used by the event loop (host key / password prompts)
     // until the session opens, then exclusively by the data pump.
-    let cols = u32::try_from(t.cols()).unwrap_or(80);
+    let (cols, rows) = (t.cols() as u32, t.rows() as u32);
     let term: SharedTerm<'_, '_, T> = Mutex::new(t);
     let launch = Channel::<NoopRawMutex, ChanInOut<'_>, 1>::new();
     let note = Cell::new(Note::None);
@@ -187,7 +185,7 @@ async fn session<T: Read + Write>(
                     io = Some(cli.open_session_pty().await?);
                 }
                 CliEvent::SessionOpened(mut opener) => {
-                    opener.pty(pty_request(cols))?;
+                    opener.pty(pty_request(cols, rows))?;
                     if target.command.is_empty() { opener.shell() } else { opener.exec(target.command.as_str()) }?;
                     if let Some(io) = io.take() {
                         session_open.set(true);
@@ -256,11 +254,11 @@ impl<R: Read> Read for LateEof<R> {
     }
 }
 
-fn pty_request(cols: u32) -> sunset::Pty {
+fn pty_request(cols: u32, rows: u32) -> sunset::Pty {
     sunset::Pty {
         term: String::try_from(PTY_TERM).unwrap_or_default(),
         cols,
-        rows: PTY_ROWS,
+        rows,
         width: 0,
         height: 0,
         modes: Vec::new(),

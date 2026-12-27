@@ -366,26 +366,26 @@ impl View {
 }
 
 /// Find a cursor position report (`ESC [ row ; col R`) whose column
-/// passes `accept`. Returns its byte range and the column. Others are
+/// passes `accept`. Returns its byte range, the row and the column. Others are
 /// skipped: Shift/Ctrl+F3 send the same shape (`ESC [ 1 ; 2 R`), with the
 /// modifier code (2..16) in place of the column.
-pub fn find_cpr(buf: &[u8], accept: impl Fn(usize) -> bool) -> Option<(core::ops::Range<usize>, usize)> {
+pub fn find_cpr(buf: &[u8], accept: impl Fn(usize) -> bool) -> Option<(core::ops::Range<usize>, usize, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
         if buf[i] == 0x1b
             && buf[i + 1] == b'['
-            && let Some((len, col)) = parse_cpr(&buf[i + 2..])
+            && let Some((len, row, col)) = parse_cpr(&buf[i + 2..])
             && accept(col)
         {
-            return Some((i..i + 2 + len, col));
+            return Some((i..i + 2 + len, row, col));
         }
         i += 1;
     }
     None
 }
 
-/// `row ; col R` after the CSI: (length, col).
-fn parse_cpr(b: &[u8]) -> Option<(usize, usize)> {
+/// `row ; col R` after the CSI: (length, row, col).
+fn parse_cpr(b: &[u8]) -> Option<(usize, usize, usize)> {
     let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
     let n1 = digits(b);
     if n1 == 0 || n1 > 5 || b.get(n1) != Some(&b';') {
@@ -396,6 +396,6 @@ fn parse_cpr(b: &[u8]) -> Option<(usize, usize)> {
     if n2 == 0 || n2 > 5 || rest.get(n2) != Some(&b'R') {
         return None;
     }
-    let col = core::str::from_utf8(&rest[..n2]).ok()?.parse().ok()?;
-    Some((n1 + 1 + n2 + 1, col))
+    let number = |s: &[u8]| core::str::from_utf8(s).ok()?.parse().ok();
+    Some((n1 + 1 + n2 + 1, number(&b[..n1])?, number(&rest[..n2])?))
 }
