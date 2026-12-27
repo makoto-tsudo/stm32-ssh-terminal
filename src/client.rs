@@ -72,6 +72,10 @@ pub async fn run<'a, T: Read + Write>(
         return Ok(());
     };
 
+    // For the remote pty: the window may have changed since the shell started,
+    // and a single command (`ssh -t board ssh host`) has not asked yet.
+    t.probe_size().await?;
+
     let mut rx_tcp = [0u8; TCP_BUF];
     let mut tx_tcp = [0u8; TCP_BUF];
     let mut socket = TcpSocket::new(ctx.stack, &mut rx_tcp, &mut tx_tcp);

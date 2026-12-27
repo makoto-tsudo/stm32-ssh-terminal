@@ -402,3 +402,35 @@ fn erasing_the_scrollback_keeps_the_screen() {
     v.feed(b"text\x1b[3J");
     assert_eq!(row(&v, 0), "text");
 }
+
+#[test]
+fn saved_cursor_includes_the_character_sets() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b(0\x1b7\x1b(B\x1b8q");
+    assert_eq!(row(&v, 0), "─");
+    // SO and G1 as well, and back to ASCII.
+    v.feed(b"\x1bc\x1b)0\x1b7\x0eq\x1b8q");
+    assert_eq!(row(&v, 0), "q");
+    v.feed(b"\x1bc\x1b(0\x1b8q");
+    assert_eq!(row(&v, 0), "q");
+}
+
+#[test]
+fn tab_stops_can_be_changed() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[3g\x1b[5G\x1bH\x1b[21G\x1bH\r\t");
+    assert_eq!(v.cursor_x, 4);
+    v.feed(b"\t");
+    assert_eq!(v.cursor_x, 20);
+    v.feed(b"\t");
+    assert_eq!(v.cursor_x, COLS - 1);
+    v.feed(b"\x1b[Z");
+    assert_eq!(v.cursor_x, 20);
+    // Without the stop at column 21, back tab goes further.
+    v.feed(b"\x1b[g\x1b[50G\x1b[Z");
+    assert_eq!(v.cursor_x, 4);
+    v.feed(b"\x1b[Z");
+    assert_eq!(v.cursor_x, 0);
+    v.feed(b"\x1bc\t");
+    assert_eq!(v.cursor_x, 8);
+}

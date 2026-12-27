@@ -133,12 +133,16 @@ impl<T: Read> Term<'_, T> {
         self.in_pos = self.in_pos.saturating_sub(n);
     }
 
-    /// Query the terminal size; the width is for the line view. The answer
+    /// Query the terminal size (if there is a terminal); the width is for
+    /// the line view, so not to be used while a line is edited. The answer
     /// is taken out of the input; keys typed meanwhile stay buffered.
-    async fn probe_size(&mut self) -> Result<(), T::Error>
+    pub(crate) async fn probe_size(&mut self) -> Result<(), T::Error>
     where
         T: Write,
     {
+        if !self.crlf {
+            return Ok(());
+        }
         self.io.write_all(SIZE_QUERY).await?;
         let _ = self.io.flush().await;
         let deadline = Instant::now() + SIZE_QUERY_WAIT;

@@ -155,7 +155,7 @@ impl KeyboardState {
                         b'4' => 0x1c,
                         b'5' => 0x1d,
                         b'6' => 0x1e,
-                        b'7' | b'-' => 0x1f,
+                        b'7' | b'-' | b'/' => 0x1f,
                         b'8' => 0x7f,
                         _ => c,
                     }

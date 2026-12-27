@@ -68,3 +68,14 @@ fn lost_release_report() {
     assert_eq!(o.as_slice(), b"b");
     assert!(st.is_repeating());
 }
+
+#[test]
+fn ctrl_slash_is_undo() {
+    for layout in [Layout::Us, Layout::Jis] {
+        let mut st = KeyboardState::new();
+        assert_eq!(keys(&mut st, layout, false, 0x01, 0x38), [0x1f]);
+        assert_eq!(keys(&mut st, layout, false, 0, 0x38), b"/");
+        // Ctrl+Shift: "?", as before.
+        assert_eq!(keys(&mut st, layout, false, 0x03, 0x38), [0x7f]);
+    }
+}

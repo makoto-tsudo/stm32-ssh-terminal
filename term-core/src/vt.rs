@@ -66,7 +66,35 @@ struct Saved {
     x: usize,
     y: usize,
     pen: Pen,
+    charsets: Charsets,
 }
+
+impl Saved {
+    const HOME: Self = Self { x: 0, y: 0, pen: Pen::DEFAULT, charsets: Charsets::ASCII };
+}
+
+/// Character sets: G0 and G1 are ASCII or line drawing, and SO selects G1.
+#[derive(Clone, Copy)]
+struct Charsets {
+    g0_line: bool,
+    g1_line: bool,
+    shift_out: bool,
+}
+
+impl Charsets {
+    const ASCII: Self = Self { g0_line: false, g1_line: false, shift_out: false };
+}
+
+/// Tab stops after a reset: every 8 columns.
+const DEFAULT_TABS: [bool; COLS] = {
+    let mut tabs = [false; COLS];
+    let mut x = 0;
+    while x < COLS {
+        tabs[x] = true;
+        x += 8;
+    }
+    tabs
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -109,9 +137,8 @@ pub struct Vt {
     main_cursor: Saved,
     top: usize,
     bottom: usize, // inclusive
-    g0_line: bool,
-    g1_line: bool,
-    shift_out: bool,
+    charsets: Charsets,
+    tabs: [bool; COLS],
     state: State,
     params: [u16; MAX_PARAMS],
     nparams: usize,
@@ -154,14 +181,13 @@ impl Vt {
             insert: false,
             origin_mode: false,
             pen: Pen::DEFAULT,
-            saved: Saved { x: 0, y: 0, pen: Pen::DEFAULT },
+            saved: Saved::HOME,
             alt: false,
-            main_cursor: Saved { x: 0, y: 0, pen: Pen::DEFAULT },
+            main_cursor: Saved::HOME,
             top: 0,
             bottom: ROWS - 1,
-            g0_line: false,
-            g1_line: false,
-            shift_out: false,
+            charsets: Charsets::ASCII,
+            tabs: DEFAULT_TABS,
             state: State::Ground,
             params: [0; MAX_PARAMS],
             nparams: 0,
@@ -192,11 +218,10 @@ impl Vt {
         self.origin_mode = false;
         self.top = 0;
         self.bottom = ROWS - 1;
-        self.g0_line = false;
-        self.g1_line = false;
-        self.shift_out = false;
+        self.charsets = Charsets::ASCII;
+        self.tabs = DEFAULT_TABS;
         self.state = State::Ground;
-        self.saved = Saved { x: 0, y: 0, pen: Pen::DEFAULT };
+        self.saved = Saved::HOME;
         self.alt = false;
         self.main_cursor = self.saved;
         self.app_cursor = false;
@@ -273,9 +298,9 @@ impl Vt {
             State::Charset(which) => {
                 let line = b == b'0';
                 if which == b'(' {
-                    self.g0_line = line;
+                    self.charsets.g0_line = line;
                 } else {
-                    self.g1_line = line;
+                    self.charsets.g1_line = line;
                 }
                 self.state = State::Ground;
             }
@@ -309,7 +334,8 @@ impl Vt {
         }
         match b {
             0x20..=0x7e => {
-                let line = if self.shift_out { self.g1_line } else { self.g0_line };
+                let sets = self.charsets;
+                let line = if sets.shift_out { sets.g1_line } else { sets.g0_line };
                 if line {
                     self.put_narrow(dec_line(b));
                 } else {
@@ -359,18 +385,15 @@ impl Vt {
             }
             0x09 => {
                 self.wrap_pending = false;
-                self.cursor_x = ((self.cursor_x / 8) + 1) * 8;
-                if self.cursor_x >= COLS {
-                    self.cursor_x = COLS - 1;
-                }
+                self.cursor_x = (self.cursor_x + 1..COLS).find(|&x| self.tabs[x]).unwrap_or(COLS - 1);
             }
             0x0a..=0x0c => self.linefeed(),
             0x0d => {
                 self.wrap_pending = false;
                 self.cursor_x = 0;
             }
-            0x0e => self.shift_out = true,
-            0x0f => self.shift_out = false,
+            0x0e => self.charsets.shift_out = true,
+            0x0f => self.charsets.shift_out = false,
             _ => {}
         }
     }
@@ -564,6 +587,7 @@ impl Vt {
                 self.cursor_x = 0;
                 self.linefeed();
             }
+            b'H' => self.tabs[self.cursor_x] = true,
             b'M' => self.reverse_index(),
             b'c' => self.reset(),
             // Other sequences with intermediates (`ESC # 8`, `ESC % G`,
@@ -665,9 +689,14 @@ impl Vt {
             b'Z' => {
                 self.wrap_pending = false;
                 for _ in 0..n.min(COLS) {
-                    self.cursor_x = self.cursor_x.saturating_sub(1) / 8 * 8;
+                    self.cursor_x = (0..self.cursor_x).rev().find(|&x| self.tabs[x]).unwrap_or(0);
                 }
             }
+            b'g' => match self.param(0, 0) {
+                0 => self.tabs[self.cursor_x] = false,
+                3 => self.tabs = [false; COLS],
+                _ => {}
+            },
             b'h' | b'l' => {
                 // ANSI modes: only IRM (4).
                 if self.params[..self.nparams].contains(&4) {
@@ -944,13 +973,14 @@ impl Vt {
     }
 
     fn cursor(&self) -> Saved {
-        Saved { x: self.cursor_x, y: self.cursor_y, pen: self.pen }
+        Saved { x: self.cursor_x, y: self.cursor_y, pen: self.pen, charsets: self.charsets }
     }
 
     fn set_cursor(&mut self, s: Saved) {
         self.cursor_x = s.x.min(COLS - 1);
         self.cursor_y = s.y.min(ROWS - 1);
         self.pen = s.pen;
+        self.charsets = s.charsets;
         self.wrap_pending = false;
     }
 
