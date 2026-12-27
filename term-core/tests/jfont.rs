@@ -47,3 +47,15 @@ fn ascii_approximations() {
     assert_eq!(jfont::ascii_approx(0x2500), b'-');
     assert_eq!(jfont::ascii_approx(0x2502), b'|');
 }
+
+#[test]
+fn common_symbols_have_an_ascii_stand_in() {
+    let shown = |s: &str| s.chars().map(|c| char::from(jfont::ascii_approx(c as u16))).collect::<String>();
+    assert_eq!(shown("←→↑↓⇒▶▼❯"), "<>^v>>v>");
+    assert_eq!(shown("‐–—−"), "----");
+    assert_eq!(shown("•●★※○◎■□"), "****oo##");
+    assert_eq!(shown("✓✔✗①⑨€"), "vvx19E");
+    assert_eq!(shown("αβμ"), "abu");
+    // Nothing similar.
+    assert_eq!(shown("Ж⑩"), "??");
+}
