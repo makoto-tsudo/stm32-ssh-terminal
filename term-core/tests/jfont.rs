@@ -56,6 +56,8 @@ fn common_symbols_have_an_ascii_stand_in() {
     assert_eq!(shown("•●★※○◎■□"), "****oo##");
     assert_eq!(shown("✓✔✗①⑨€"), "vvx19E");
     assert_eq!(shown("αβμ"), "abu");
+    assert_eq!(shown("\u{2003}\u{2009}\u{202F}\u{205F}"), "    ");
+    assert_eq!(shown("†∙◇℃≒ⅠⅤⅩⅰⅴⅹ"), "+*#C=IVXivx");
     // Nothing similar.
-    assert_eq!(shown("Ж⑩"), "??");
+    assert_eq!(shown("Ж⑩Ⅱ"), "???");
 }

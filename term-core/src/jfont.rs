@@ -135,6 +135,8 @@ pub fn ascii_approx(cp: u16) -> u8 {
         0x2502 => b'|',
         0x250C..=0x253C => b'+',
         0x2580..=0x259F | 0x25C6 => b'#',
+        // Spaces of other widths.
+        0x2000..=0x200A | 0x202F | 0x205F => b' ',
         // Dashes (‐ ‑ ‒ – — ―) and the minus sign.
         0x2010..=0x2015 | 0x2212 => b'-',
         0x2018 | 0x2019 | 0x2032 => b'\'',
@@ -144,22 +146,31 @@ pub fn ascii_approx(cp: u16) -> u8 {
         0x2265 | 0x2267 => b'>',
         0x2260 => b'#',
         0x2248 | 0x223C => b'~',
-        0x2261 => b'=',
+        0x2252 | 0x2261 => b'=',
         0x23BA..=0x23BD => b'-',
         // Arrows, triangles and prompt marks: ← ⇐ ◀ ◁ ◂ ◄ ‹ ❮ and so on.
         0x2190 | 0x21D0 | 0x25C0 | 0x25C1 | 0x25C2 | 0x25C4 | 0x2039 | 0x276E => b'<',
         0x2192 | 0x21D2 | 0x25B6 | 0x25B7 | 0x25B8 | 0x25BA | 0x203A | 0x276F | 0x279C | 0x2023 => b'>',
         0x2191 | 0x21D1 | 0x25B2..=0x25B4 => b'^',
         0x2193 | 0x21D3 | 0x25BC..=0x25BE => b'v',
-        // Bullets, ● ※ and stars; ○ ◎ ◯; ■ □ ▪ ▫.
-        0x2022 | 0x25CF | 0x203B | 0x2605 | 0x2606 | 0x2731..=0x273D => b'*',
+        // Bullets, ● ※ and stars; ○ ◎ ◯; ■ □ ▪ ▫ ◇.
+        0x2022 | 0x2219 | 0x25CF | 0x203B | 0x2605 | 0x2606 | 0x2731..=0x273D => b'*',
         0x25CB | 0x25CE | 0x25E6 | 0x25EF => b'o',
-        0x25A0 | 0x25A1 | 0x25AA | 0x25AB => b'#',
+        0x25A0 | 0x25A1 | 0x25AA | 0x25AB | 0x25C7 => b'#',
         // Check marks and crosses.
         0x2713 | 0x2714 => b'v',
         0x2715..=0x2718 => b'x',
         // ① to ⑨
         0x2460..=0x2468 => b'1' + (cp - 0x2460) as u8,
+        // Roman numerals of one letter: Ⅰ Ⅴ Ⅹ ⅰ ⅴ ⅹ
+        0x2160 => b'I',
+        0x2164 => b'V',
+        0x2169 => b'X',
+        0x2170 => b'i',
+        0x2174 => b'v',
+        0x2179 => b'x',
+        0x2020 => b'+',
+        0x2103 => b'C',
         0x20AC => b'E',
         // α β γ δ ε λ μ σ ω
         0x03B1 => b'a',
