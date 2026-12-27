@@ -87,7 +87,7 @@ ssh admin@192.168.1.50 status
 | `hostkey` | ホスト鍵のフィンガープリント |
 | `echo` / `clear` / `reboot` / `exit` | — |
 
-**キー操作**: Backspace、Ctrl-C（入力中の行を破棄）、Ctrl-D（空の行で押すとログアウト）、Ctrl-U（行を消去）、Ctrl-L（画面をクリア）、↑↓（履歴、8件）。
+**キー操作**: ←→（カーソル移動）、Home / Ctrl-A（行頭へ）、End / Ctrl-E（行末へ）、Backspace、Delete、Ctrl-C（入力中の行を破棄）、Ctrl-D（空の行で押すとログアウト）、Ctrl-U（行を消去）、Ctrl-L（画面をクリア）、↑↓（履歴、8件）。
 
 ## IP アドレスの設定
 初期設定は DHCP です。`ip` コマンドで固定 IP に変えられます。設定は Flash に保存され、**再起動しなくてもその場で切り替わります**。

@@ -18,10 +18,14 @@ pub const ERASE_CHAR: &[u8] = b"\x08 \x08";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Nothing,
-    /// Echo this printable character.
+    /// This printable character was typed at the cursor.
     Echo(u8),
-    /// Erase one character (`ERASE_CHAR`).
+    /// The character left of the cursor was erased.
     Erase,
+    /// The character at the cursor was deleted.
+    Delete,
+    /// The cursor moves this many characters (negative: to the left).
+    Move(isize),
     /// The line is full: ring the bell.
     Bell,
     /// Clear the line and redraw prompt + `line()`.
@@ -57,13 +61,18 @@ impl EscState {
 /// Command line editor.
 ///
 /// Keys: Backspace, Ctrl-C (cancel line), Ctrl-D (logout on empty line),
-/// Ctrl-U (kill line), Ctrl-L (clear screen), Up/Down (history).
+/// Ctrl-U (kill line), Ctrl-L (clear screen), Up/Down (history),
+/// Left/Right, Home / Ctrl-A, End / Ctrl-E, Delete.
 pub struct LineEditor {
+    /// ASCII only, so byte and character positions are the same.
     line: Line,
+    cursor: usize,
     history: Deque<Line, HISTORY>,
     /// Position while browsing history: None = editing a new line.
     hist_pos: Option<usize>,
     esc: EscState,
+    /// Number in the current escape sequence (`ESC [ 3 ~`).
+    esc_param: u16,
     last_cr: bool,
 }
 
@@ -75,7 +84,15 @@ impl Default for LineEditor {
 
 impl LineEditor {
     pub const fn new() -> Self {
-        Self { line: String::new(), history: Deque::new(), hist_pos: None, esc: EscState::Ground, last_cr: false }
+        Self {
+            line: String::new(),
+            cursor: 0,
+            history: Deque::new(),
+            hist_pos: None,
+            esc: EscState::Ground,
+            esc_param: 0,
+            last_cr: false,
+        }
     }
 
     /// The line being edited.
@@ -83,17 +100,44 @@ impl LineEditor {
         &self.line
     }
 
+    /// The part of the line from the cursor on.
+    pub fn tail(&self) -> &str {
+        &self.line[self.cursor..]
+    }
+
+    fn move_to(&mut self, cursor: usize) -> Action {
+        let by = cursor as isize - self.cursor as isize;
+        self.cursor = cursor;
+        if by == 0 { Action::Nothing } else { Action::Move(by) }
+    }
+
+    fn insert(&mut self, b: u8) -> Action {
+        if self.line.len() == LINE_MAX {
+            return Action::Bell;
+        }
+        let tail = Line::try_from(self.tail()).unwrap_or_default();
+        self.line.truncate(self.cursor);
+        let _ = self.line.push(char::from(b));
+        let _ = self.line.push_str(&tail);
+        self.cursor += 1;
+        Action::Echo(b)
+    }
+
     pub fn feed(&mut self, b: u8) -> Action {
         // ANSI escape sequences (arrow keys etc.)
         match self.esc {
             EscState::Escape => {
                 self.esc = self.esc.after_escape(b);
+                self.esc_param = 0;
                 return Action::Nothing;
             }
             EscState::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     self.esc = EscState::Ground;
-                    return self.history_key(b);
+                    return self.escape_key(b);
+                }
+                if b.is_ascii_digit() {
+                    self.esc_param = self.esc_param.saturating_mul(10).saturating_add(u16::from(b - b'0'));
                 }
                 return Action::Nothing;
             }
@@ -107,20 +151,25 @@ impl LineEditor {
             b'\n' if was_cr => Action::Nothing, // CR LF counts as one Enter
             b'\r' | b'\n' => Action::Submit,
             0x7f | 0x08 => {
-                if self.line.pop().is_some() {
-                    Action::Erase
-                } else {
-                    Action::Nothing
+                if self.cursor == 0 {
+                    return Action::Nothing;
                 }
+                self.cursor -= 1;
+                self.line.remove(self.cursor);
+                Action::Erase
             }
+            0x01 => self.move_to(0),
+            0x05 => self.move_to(self.line.len()),
             0x03 => {
                 self.line.clear();
+                self.cursor = 0;
                 self.hist_pos = None;
                 Action::Cancel
             }
             0x04 if self.line.is_empty() => Action::Logout,
             0x15 => {
                 self.line.clear();
+                self.cursor = 0;
                 Action::Redraw
             }
             0x0c => Action::ClearScreen,
@@ -128,12 +177,24 @@ impl LineEditor {
                 self.esc = EscState::Escape;
                 Action::Nothing
             }
-            0x20..=0x7e => {
-                if self.line.push(b as char).is_ok() {
-                    Action::Echo(b)
-                } else {
-                    Action::Bell
-                }
+            0x20..=0x7e => self.insert(b),
+            _ => Action::Nothing,
+        }
+    }
+
+    /// Cursor and editing keys; `b` is the last byte of the sequence.
+    fn escape_key(&mut self, b: u8) -> Action {
+        let end = self.line.len();
+        match (b, self.esc_param) {
+            (b'A' | b'B', _) => self.history_key(b),
+            (b'C', _) => self.move_to((self.cursor + 1).min(end)),
+            (b'D', _) => self.move_to(self.cursor.saturating_sub(1)),
+            // Home and End have several codes, depending on the terminal.
+            (b'H', _) | (b'~', 1 | 7) => self.move_to(0),
+            (b'F', _) | (b'~', 4 | 8) => self.move_to(end),
+            (b'~', 3) if self.cursor < end => {
+                self.line.remove(self.cursor);
+                Action::Delete
             }
             _ => Action::Nothing,
         }
@@ -154,6 +215,7 @@ impl LineEditor {
             Some(p) => self.history.iter().nth(p).cloned().unwrap_or_default(),
             None => Line::new(),
         };
+        self.cursor = self.line.len();
         Action::Redraw
     }
 
@@ -161,6 +223,7 @@ impl LineEditor {
     /// added to the history. The editor starts a new line.
     pub fn take_command(&mut self) -> Line {
         let line = core::mem::take(&mut self.line);
+        self.cursor = 0;
         self.hist_pos = None;
         let cmd = Line::try_from(line.trim()).unwrap_or_default();
         if !cmd.is_empty() && self.history.back() != Some(&cmd) {
@@ -288,10 +351,13 @@ impl<const N: usize> Prompt<N> {
 /// to `out`. Text must be printable ASCII (one cell per byte).
 pub struct View {
     cols: usize,
-    /// Cells written since the start of the prompt.
+    /// Cells from the start of the prompt to the cursor.
     pos: usize,
-    /// The last cell of a row was just written; the break to the next row
-    /// is sent before the next character (like a terminal's pending wrap).
+    /// Cells from the start of the prompt to the end of the line.
+    end: usize,
+    /// The cursor is still on the last cell of a row, after its character;
+    /// the break to the next row is sent before the next character (like a
+    /// terminal's pending wrap).
     at_edge: bool,
 }
 
@@ -300,7 +366,7 @@ pub type ViewOut = String<512>;
 
 impl View {
     pub const fn new(cols: usize) -> Self {
-        Self { cols: if cols < 2 { 2 } else { cols }, pos: 0, at_edge: false }
+        Self { cols: if cols < 2 { 2 } else { cols }, pos: 0, end: 0, at_edge: false }
     }
 
     /// Terminal width this view assumes.
@@ -311,6 +377,7 @@ impl View {
     /// The cursor is at the start of a new prompt.
     pub fn start(&mut self) {
         self.pos = 0;
+        self.end = 0;
         self.at_edge = false;
     }
 
@@ -327,9 +394,76 @@ impl View {
                 self.at_edge = true;
             }
         }
+        self.end = self.end.max(self.pos);
     }
 
-    /// Erase the character left of the cursor.
+    /// Show what `action` changed in the line of `ed` (typing, erasing and
+    /// moving; the other actions are up to the caller).
+    pub fn show(&mut self, action: Action, ed: &LineEditor, out: &mut ViewOut) {
+        match action {
+            Action::Echo(b) => {
+                self.put(char::from(b).encode_utf8(&mut [0; 4]), out);
+                self.put_tail(ed.tail(), out);
+            }
+            Action::Erase if ed.tail().is_empty() => self.erase(out),
+            Action::Erase => {
+                self.go(self.pos.saturating_sub(1), out);
+                self.put_tail(ed.tail(), out);
+            }
+            Action::Delete => self.put_tail(ed.tail(), out),
+            Action::Move(by) => self.go(self.pos.saturating_add_signed(by), out),
+            _ => {}
+        }
+    }
+
+    /// Move to the end of the line.
+    pub fn go_to_end(&mut self, out: &mut ViewOut) {
+        self.go(self.end, out);
+    }
+
+    /// Replace everything from the cursor on by `tail`; the cursor stays.
+    fn put_tail(&mut self, tail: &str, out: &mut ViewOut) {
+        let (at, old_end) = (self.pos, self.end);
+        self.put(tail, out);
+        let end = self.pos;
+        while self.pos < old_end {
+            self.put(" ", out);
+        }
+        self.end = end;
+        self.go(at, out);
+    }
+
+    /// Row (from the start of the prompt) and column of the cursor.
+    fn row_col(&self) -> (usize, usize) {
+        if self.at_edge {
+            (self.pos / self.cols - 1, self.cols - 1)
+        } else {
+            (self.pos / self.cols, self.pos % self.cols)
+        }
+    }
+
+    /// Move the cursor to cell `pos` of the prompt + line.
+    fn go(&mut self, pos: usize, out: &mut ViewOut) {
+        use core::fmt::Write as _;
+        let pos = pos.min(self.end);
+        // The row after a full last row may not exist on the screen yet.
+        let at_edge = pos == self.end && pos > 0 && pos.is_multiple_of(self.cols);
+        if (pos, at_edge) == (self.pos, self.at_edge) {
+            return;
+        }
+        let (from, _) = self.row_col();
+        self.pos = pos;
+        self.at_edge = at_edge;
+        let (row, col) = self.row_col();
+        if row < from {
+            let _ = write!(out, "\x1b[{}A", from - row);
+        } else if row > from {
+            let _ = write!(out, "\x1b[{}B", row - from);
+        }
+        let _ = write!(out, "\x1b[{}G", col + 1);
+    }
+
+    /// Erase the character left of the cursor, at the end of the line.
     pub fn erase(&mut self, out: &mut ViewOut) {
         if self.pos == 0 {
             return;
@@ -349,13 +483,14 @@ impl View {
             let _ = out.push_str("\x08 \x08");
         }
         self.pos -= 1;
+        self.end = self.pos;
     }
 
     /// Move to the start of the prompt and clear everything after it, so
     /// the caller can `put` prompt + line again.
     pub fn rewind(&mut self, out: &mut ViewOut) {
         use core::fmt::Write as _;
-        let row = if self.at_edge { (self.pos - 1) / self.cols } else { self.pos / self.cols };
+        let (row, _) = self.row_col();
         let _ = out.push('\r');
         if row > 0 {
             let _ = write!(out, "\x1b[{}A", row);

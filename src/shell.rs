@@ -293,9 +293,17 @@ impl<T: Write> Term<'_, T> {
         self.put(line).await
     }
 
-    async fn erase(&mut self) -> Result<(), T::Error> {
+    /// Show an edit of the command line.
+    async fn show(&mut self, action: Action, ed: &LineEditor) -> Result<(), T::Error> {
         let mut out = ViewOut::new();
-        self.view.erase(&mut out);
+        self.view.show(action, ed, &mut out);
+        self.raw(out.as_bytes()).await
+    }
+
+    /// Move to the end of the command line, before other output.
+    async fn go_to_end(&mut self) -> Result<(), T::Error> {
+        let mut out = ViewOut::new();
+        self.view.go_to_end(&mut out);
         self.raw(out.as_bytes()).await
     }
 
@@ -492,11 +500,13 @@ async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<
         };
         match ed.feed(b) {
             Action::Nothing => {}
-            Action::Echo(c) => t.put(core::str::from_utf8(&[c]).unwrap_or("?")).await?,
-            Action::Erase => t.erase().await?,
+            action @ (Action::Echo(_) | Action::Erase | Action::Delete | Action::Move(_)) => {
+                t.show(action, &ed).await?;
+            }
             Action::Bell => t.raw(b"\x07").await?,
             Action::Redraw => t.redraw(user, ed.line()).await?,
             Action::Submit => {
+                t.go_to_end().await?;
                 t.write_str("\n").await?;
                 let cmd = ed.take_command();
                 if !cmd.is_empty()
@@ -507,6 +517,7 @@ async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<
                 t.prompt(user).await?;
             }
             Action::Cancel => {
+                t.go_to_end().await?;
                 t.write_str("^C\n").await?;
                 t.prompt(user).await?;
             }
@@ -518,6 +529,7 @@ async fn interactive<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx, who: &Who<
                 t.raw(CLEAR_SCREEN).await?;
                 t.prompt(user).await?;
                 t.put(ed.line()).await?;
+                t.show(Action::Move(-(ed.tail().len() as isize)), &ed).await?;
             }
         }
     }

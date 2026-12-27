@@ -63,7 +63,7 @@ fn history_navigation() {
     assert_eq!(ed.line(), "");
     assert_eq!(*feed(&mut ed, b"\x1b[B").last().unwrap(), Action::Nothing);
     // Other sequences are swallowed.
-    assert_eq!(feed(&mut ed, b"\x1b[3~"), [Action::Nothing; 4]);
+    assert_eq!(feed(&mut ed, b"\x1b[5~"), [Action::Nothing; 4]);
     assert_eq!(ed.line(), "");
 }
 
@@ -237,4 +237,101 @@ fn alt_arrow_is_not_typed() {
         p.feed(*b);
     }
     assert_eq!(p.take().as_str(), "ok");
+}
+
+#[test]
+fn cursor_keys_edit_the_middle() {
+    let last = |ed: &mut LineEditor, s: &[u8]| *feed(ed, s).last().unwrap();
+    let mut ed = LineEditor::new();
+    assert_eq!(last(&mut ed, b"\x1b[D"), Action::Nothing); // empty line
+    assert_eq!(last(&mut ed, b"\x1b[3~"), Action::Nothing);
+    feed(&mut ed, b"abd");
+    assert_eq!(last(&mut ed, b"\x1b[C"), Action::Nothing); // at the end
+    assert_eq!(last(&mut ed, b"\x1b[3~"), Action::Nothing);
+    assert_eq!(last(&mut ed, b"\x1b[D"), Action::Move(-1));
+    assert_eq!(ed.feed(b'c'), Action::Echo(b'c'));
+    assert_eq!((ed.line(), ed.tail()), ("abcd", "d"));
+    assert_eq!(ed.feed(0x7f), Action::Erase);
+    assert_eq!((ed.line(), ed.tail()), ("abd", "d"));
+    // Home and End, in every form.
+    for (home, end) in [
+        (&b"\x1b[H"[..], &b"\x1b[F"[..]),
+        (b"\x1bOH", b"\x1bOF"),
+        (b"\x1b[1~", b"\x1b[4~"),
+        (b"\x1b[7~", b"\x1b[8~"),
+        (b"\x01", b"\x05"),
+    ] {
+        feed(&mut ed, home);
+        assert_eq!(ed.tail(), "abd");
+        assert_eq!(last(&mut ed, end), Action::Move(3));
+    }
+    feed(&mut ed, b"\x01");
+    assert_eq!(ed.feed(0x7f), Action::Nothing); // nothing to the left
+    assert_eq!(last(&mut ed, b"\x1b[3~"), Action::Delete);
+    assert_eq!(ed.line(), "bd");
+    // Function keys are not Home or Delete.
+    assert_eq!(last(&mut ed, b"\x1b[15~"), Action::Nothing);
+    // Enter takes the whole line, wherever the cursor is; the history
+    // comes back with the cursor at its end.
+    assert_eq!(ed.feed(b'\r'), Action::Submit);
+    assert_eq!(ed.take_command().as_str(), "bd");
+    feed(&mut ed, b"\x1b[A!");
+    assert_eq!(ed.line(), "bd!");
+}
+
+#[test]
+fn full_line_can_be_edited() {
+    let mut ed = LineEditor::new();
+    feed(&mut ed, &[b'x'; 128]);
+    feed(&mut ed, b"\x01");
+    assert_eq!(ed.feed(b'y'), Action::Bell);
+    feed(&mut ed, b"\x1b[3~y");
+    assert_eq!(ed.line(), format!("y{}", "x".repeat(127)));
+}
+
+/// Random editing on the emulated terminal, at the bottom of the screen
+/// and with prompts of every length around the row width: the screen must
+/// always show prompt + line, with the cursor in the right place.
+#[test]
+fn edited_line_on_emulated_terminal() {
+    use term_core::vt::{COLS, ROWS};
+    let keys: [&[u8]; 12] = [
+        b"a", b"b", b"c", b"d", b"\x7f", b"\x7f", b"\x1b[3~", b"\x1b[D", b"\x1b[D", b"\x1b[C", b"\x01", b"\x05",
+    ];
+    let mut seed = 1u32;
+    for prompt_len in COLS - 12..COLS + 4 {
+        let prompt = "p".repeat(prompt_len);
+        let mut vt = Vt::new();
+        vt.feed(format!("\x1b[{ROWS};1H").as_bytes());
+        let (mut ed, mut view, mut out) = (LineEditor::new(), View::new(COLS), ViewOut::new());
+        view.start();
+        view.put(&prompt, &mut out);
+        // The row of the prompt moves up when the line needs a new row.
+        let mut rows = prompt_len.div_ceil(COLS);
+        for _ in 0..600 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            for &b in keys[(seed >> 16) as usize % keys.len()] {
+                let action = ed.feed(b);
+                view.show(action, &ed, &mut out);
+            }
+            vt.feed(out.as_bytes());
+            out.clear();
+            let text = format!("{prompt}{}", ed.line());
+            rows = rows.max(text.len().div_ceil(COLS));
+            let shown: String<1024> = (ROWS - rows..ROWS)
+                .flat_map(|r| (0..COLS).map(move |c| (r, c)))
+                .map(|(r, c)| char::from(vt.cell(r, c).ch as u8))
+                .collect();
+            assert_eq!(shown.trim_end(), text);
+            let at = text.len() - ed.tail().len();
+            let cursor = (vt.cursor_y + rows - ROWS) * COLS + vt.cursor_x;
+            // After a full row, the end of that row is right as well.
+            let row_end = ed.tail().is_empty() && at % COLS == 0 && cursor + 1 == at;
+            assert!(cursor == at || row_end, "cursor at {cursor}, not {at}");
+        }
+        view.go_to_end(&mut out);
+        view.rewind(&mut out);
+        vt.feed(out.as_bytes());
+        assert_eq!((vt.cursor_y, vt.cursor_x), (ROWS - rows, 0));
+    }
 }
