@@ -161,7 +161,17 @@ impl Store {
         let mut new = self.with(Settings::clone);
         let result = f(&mut new);
         if result.is_ok() {
+            let no_copy = !persist.writer.has_copy();
             persist.save(&new)?;
+            if no_copy {
+                // The other sector could not be read. Should it be readable
+                // again at the next boot, its old settings might win (we do
+                // not know its sequence number): write over it as well. Not
+                // waiting in between: the caller may be dropped there.
+                if let Err(e) = persist.save(&new) {
+                    warn!("could not write the second copy of the configuration: {:?}", e);
+                }
+            }
             self.settings.lock(|s| *s.borrow_mut() = new);
             self.damaged.store(false, Ordering::Relaxed);
         }

@@ -194,6 +194,11 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// There is a complete copy in flash.
+    pub fn has_copy(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Store a complete copy. `settings_len`: the programmed part of
     /// `img.settings` (the rest must be 0xFF). On error the copy in use
     /// is untouched.
