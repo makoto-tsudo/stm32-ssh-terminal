@@ -8,7 +8,7 @@
 
 use core::fmt::{self, Write as _};
 
-use embassy_time::{Duration, Instant, Timer, with_deadline};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use embedded_io_async::{ErrorType, Read, Write};
 use heapless::String;
 use term_core::lineedit::{Action, ERASE_CHAR, LineEditor, Prompt, PromptAction, View, ViewOut, find_cpr};
@@ -61,18 +61,21 @@ const RESET_TERMINAL: &[u8] = b"\x1bc";
 /// (after `ssh` / `bridge`), keeping the screen and cursor position:
 /// scroll region, origin mode, alternate screen, attributes, autowrap, insert mode,
 /// visible cursor, normal cursor and keypad keys, mouse and focus reports,
-/// bracketed paste, ASCII character set.
+/// bracketed paste, ASCII character set, tab stops every 8 columns.
 ///
 /// `?1049l` comes right after a cursor save: where the alternate screen is
 /// not in use, terminals may still restore the saved cursor.
 const SANE_TERMINAL: &[u8] = b"\x1b7\x1b[?6l\x1b[r\x1b8\x1b[?1049l\x1b[0m\x1b[?7h\x1b[4l\x1b[?25h\x1b[?1l\x1b>\
-    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b(B\x0f";
+    \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b(B\x0f\x1b[?5W";
 /// Login name length on the LCD login prompt.
 const LOGIN_NAME_MAX: usize = 32;
 /// Delay after a failed local login.
 const LOGIN_FAIL_DELAY_S: u64 = 2;
 /// Input read ahead from the terminal.
 const IN_BUF: usize = 64;
+/// `discard_typed`: input that comes within this time of the last was
+/// already on its way.
+const DISCARD_GAP: Duration = Duration::from_millis(20);
 const CTRL_C: u8 = 0x03;
 
 enum Flow {
@@ -109,6 +112,7 @@ impl<T: Read> Term<'_, T> {
     async fn fill(&mut self) -> Result<bool, T::Error> {
         loop {
             if self.in_pos == self.in_len {
+                self.inbuf.zeroize(); // may have been a password
                 let n = self.io.read(&mut self.inbuf).await?;
                 if n == 0 {
                     return Ok(false);
@@ -125,6 +129,32 @@ impl<T: Read> Term<'_, T> {
             }
             return Ok(true);
         }
+    }
+
+    /// Drop what was typed so far (on a terminal), e.g. a password typed
+    /// ahead for a prompt that does not come: the next reader would show it.
+    pub(crate) async fn discard_typed(&mut self) -> Result<(), T::Error> {
+        if !self.crlf {
+            return Ok(()); // data, not keys
+        }
+        if self.in_pos < self.in_len {
+            self.skip_lf = self.inbuf[self.in_len - 1] == b'\r';
+        }
+        self.in_pos = 0;
+        self.in_len = 0;
+        self.inbuf.zeroize();
+        // More may wait in the layers below. (Bounded, for endless input.)
+        for _ in 0..64 {
+            match with_timeout(DISCARD_GAP, self.io.read(&mut self.inbuf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    self.skip_lf = self.inbuf[n - 1] == b'\r';
+                    self.inbuf.zeroize();
+                }
+                Ok(Err(e)) => return Err(e),
+                _ => break, // nothing more, or EOF (seen again by the next read)
+            }
+        }
+        Ok(())
     }
 
     /// Give back the last `n` bytes returned by `Read::read` (they are
@@ -175,6 +205,7 @@ impl<T: Read> Term<'_, T> {
         self.inbuf.copy_within(self.in_pos..self.in_len, 0);
         self.in_len -= self.in_pos;
         self.in_pos = 0;
+        self.inbuf[self.in_len..].zeroize();
         self.in_len < IN_BUF
     }
 
@@ -223,7 +254,7 @@ impl<T: Read> Term<'_, T> {
         if !self.fill().await? {
             return Ok(None);
         }
-        let b = self.inbuf[self.in_pos];
+        let b = core::mem::take(&mut self.inbuf[self.in_pos]);
         self.in_pos += 1;
         self.skip_lf = b == b'\r';
         Ok(Some(b))

@@ -728,17 +728,24 @@ impl Vt {
         }
     }
 
-    /// REP: the last character `n` times more (at most a full screen).
+    /// REP: the last character `n` times more, at most one line: programs
+    /// use it for runs within a line, and with a longer one a remote could
+    /// keep the terminal busy for seconds with a few bytes.
     fn repeat_last(&mut self, n: usize) {
         let Some((ch, width)) = self.last else { return };
-        for _ in 0..n.min(COLS * ROWS) {
+        for _ in 0..n.min(COLS) {
             if width == WIDE_L { self.put_wide(ch) } else { self.put_narrow(ch) }
         }
     }
 
-    /// `CSI ? Pm h` / `CSI ? Pm l` (DECSET / DECRST).
+    /// `CSI ? Pm h` / `CSI ? Pm l` (DECSET / DECRST), and
+    /// `CSI ? 5 W` (DECST8C): tab stops every 8 columns again.
     fn dec_private_mode(&mut self, f: u8) {
         let set = match f {
+            b'W' if self.param(0, 0) == 5 => {
+                self.tabs = DEFAULT_TABS;
+                return;
+            }
             b'h' => true,
             b'l' => false,
             _ => return,

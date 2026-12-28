@@ -172,6 +172,10 @@ pub struct LocalTty {
     redraw: bool,
 }
 
+/// Output interpreted before other tasks get a turn: some sequences move
+/// the whole screen with a few bytes.
+const FEED_CHUNK: usize = 64;
+
 /// Screen colour after `Ra8875::init`, the same as after `Vt::new`.
 const LCD_BG: Rgb = PALETTE[vt::DEFAULT_BG as usize];
 
@@ -281,11 +285,16 @@ impl ErrorType for LocalTty {
 
 impl Write for LocalTty {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Infallible> {
-        self.vt.feed(buf);
-        APP_CURSOR.store(self.vt.app_cursor, Ordering::Relaxed);
-        if !self.vt.replies.is_empty() {
-            push_input(&self.vt.replies);
-            self.vt.replies.clear();
+        // (Drawn by the next read, should this write be dropped halfway.)
+        self.redraw = true;
+        for chunk in buf.chunks(FEED_CHUNK) {
+            self.vt.feed(chunk);
+            APP_CURSOR.store(self.vt.app_cursor, Ordering::Relaxed);
+            if !self.vt.replies.is_empty() {
+                push_input(&self.vt.replies);
+                self.vt.replies.clear();
+            }
+            yield_now().await;
         }
         if Instant::now() >= self.check_at {
             self.check_lcd().await;

@@ -42,7 +42,11 @@ pub(super) async fn cmd_passwd<T: Read + Write>(t: &mut Term<'_, T>, ctx: &Ctx) 
         Err(e) => out!(t, "passwd: {}\n", e),
         Ok(h) => {
             let r = ctx.config.set(|s| s.password = Some(h)).await;
+            let ok = r.is_ok();
             t.saved(r).await?;
+            if ok && ctx.config.overwrite_old_copy().await.is_err() {
+                out!(t, "warning: the hash of the old password may still be in flash\n");
+            }
         }
     }
     Ok(())

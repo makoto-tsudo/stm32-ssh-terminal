@@ -434,3 +434,21 @@ fn tab_stops_can_be_changed() {
     v.feed(b"\x1bc\t");
     assert_eq!(v.cursor_x, 8);
 }
+
+#[test]
+fn repeat_is_limited_to_one_line() {
+    let mut v = Vt::new();
+    v.feed(b"x\x1b[9999b");
+    assert_eq!((v.cursor_y, v.cursor_x), (1, 1));
+}
+
+#[test]
+fn decst8c_restores_the_default_tab_stops() {
+    let mut v = Vt::new();
+    v.feed(b"\x1b[3g\x1b[?4W\r\t");
+    assert_eq!(v.cursor_x, 99);
+    v.feed(b"\x1b[?5W\r\t");
+    assert_eq!(v.cursor_x, 8);
+    v.feed(b"\t");
+    assert_eq!(v.cursor_x, 16);
+}

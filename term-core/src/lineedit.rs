@@ -5,6 +5,7 @@
 //! passwords. Both return what the terminal driver must do next.
 
 use heapless::{Deque, String};
+use zeroize::Zeroize;
 
 pub const LINE_MAX: usize = 128;
 pub const HISTORY: usize = 8;
@@ -263,6 +264,20 @@ pub struct Prompt<const N: usize> {
     non_ascii: bool,
 }
 
+/// The input may be a password.
+impl<const N: usize> Drop for Prompt<N> {
+    fn drop(&mut self) {
+        wipe(&mut self.line);
+    }
+}
+
+/// Clear `s` and overwrite its whole buffer, erased characters included.
+pub fn wipe<const N: usize>(s: &mut String<N>) {
+    while s.push('\0').is_ok() {}
+    s.as_mut_str().zeroize();
+    s.clear();
+}
+
 impl<const N: usize> Default for Prompt<N> {
     fn default() -> Self {
         Self::new()
@@ -290,7 +305,9 @@ impl<const N: usize> Prompt<N> {
     }
 
     pub fn take(&mut self) -> String<N> {
-        core::mem::take(&mut self.line)
+        let line = self.line.clone();
+        wipe(&mut self.line);
+        line
     }
 
     pub fn feed(&mut self, b: u8) -> PromptAction {

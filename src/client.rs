@@ -67,9 +67,11 @@ pub async fn run<'a, T: Read + Write>(
         }
     };
 
+    // Whenever no session comes about, what was typed meanwhile is dropped:
+    // it may be the password, and the shell would show and run it.
     let Some(addr) = ctx.resolve(target.host).await else {
         t.print(format_args!("ssh: could not resolve hostname {}\n", target.host)).await?;
-        return Ok(());
+        return t.discard_typed().await;
     };
 
     // For the remote pty: the window may have changed since the shell started,
@@ -84,15 +86,16 @@ pub async fn run<'a, T: Read + Write>(
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             t.print(format_args!("ssh: connect to {} port {}: {:?}\n", target.host, target.port, Dbg(e))).await?;
-            return Ok(());
+            return t.discard_typed().await;
         }
         Err(_) => {
             t.print(format_args!("ssh: connect to {} port {}: timed out\n", target.host, target.port)).await?;
-            return Ok(());
+            return t.discard_typed().await;
         }
     }
 
-    let outcome = session(t, ctx, &target, &mut socket).await;
+    let session_open = Cell::new(false);
+    let outcome = session(t, ctx, &target, &mut socket, &session_open).await;
     socket.abort();
     // Bounded: a vanished peer would keep flush() (and this shell) waiting.
     let _ = with_timeout(FLUSH_TIMEOUT, socket.flush()).await;
@@ -104,7 +107,8 @@ pub async fn run<'a, T: Read + Write>(
         Ok(msg) => t.print(format_args!("\nConnection to {} closed{}.\n", target.host, Msg(msg))).await,
         Err(Fail::Term(e)) => Err(e),
         Err(Fail::Ssh(e)) => t.print(format_args!("\nssh: {}: {:?}\n", target.host, Dbg(e))).await,
-    }
+    }?;
+    if session_open.get() { Ok(()) } else { t.discard_typed().await }
 }
 
 /// Runs the SSH protocol. Returns a short note for the closing message.
@@ -113,6 +117,7 @@ async fn session<T: Read + Write>(
     ctx: &Ctx,
     target: &Target<'_>,
     socket: &mut TcpSocket<'_>,
+    session_open: &Cell<bool>,
 ) -> Result<Note, Fail<T::Error>> {
     let mut ssh_rx = [0u8; 2048];
     let mut ssh_tx = [0u8; 2048];
@@ -124,7 +129,6 @@ async fn session<T: Read + Write>(
     let term: SharedTerm<'_, '_, T> = Mutex::new(t);
     let launch = Channel::<NoopRawMutex, ChanInOut<'_>, 1>::new();
     let note = Cell::new(Note::None);
-    let session_open = Cell::new(false);
     // Host key the user accepted for this connection, so a re-key with the
     // same key works even if it could not be saved to `knownhosts`.
     let accepted = Cell::new(None);
@@ -399,18 +403,7 @@ async fn check_hostkey<T: Read + Write>(
                 return Ok(false);
             }
             let mut t = term.lock().await;
-            t.print(format_args!(
-                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
-                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-                 The ED25519 host key for {} has changed.\n\
-                 New fingerprint: {}\n\
-                 If this is expected, remove the old entry with 'knownhosts del'.\n",
-                target.host,
-                fp.as_str()
-            ))
-            .await
-            .map_err(Fail::Term)?;
+            warn_changed(&mut t, target, &fp).await.map_err(Fail::Term)?;
             return Ok(false);
         }
         None if session_open => return Ok(false),
@@ -418,6 +411,8 @@ async fn check_hostkey<T: Read + Write>(
     }
 
     let mut t = term.lock().await;
+    // A password typed ahead is not the answer, and would be shown.
+    t.discard_typed().await.map_err(Fail::Term)?;
     t.print(format_args!(
         "The authenticity of host '{}' can't be established.\n\
          ED25519 key fingerprint is {}.\n\
@@ -432,7 +427,6 @@ async fn check_hostkey<T: Read + Write>(
         note.set(Note::HostKeyRejected);
         return Ok(false);
     }
-    accepted.set(Some(*key));
 
     let entry = KnownHost {
         host: String::try_from(target.host).unwrap_or_default(),
@@ -442,20 +436,57 @@ async fn check_hostkey<T: Read + Write>(
     let saved = ctx
         .config
         .update(|s| {
-            s.known_hosts.retain(|h| !(h.port == entry.port && h.host.eq_ignore_ascii_case(&entry.host)));
-            s.known_hosts.push(entry).map_err(|_| ())
+            // Another session may have added the host during the question.
+            match s.known_host(&entry.host, entry.port) {
+                Some(h) if h.key == entry.key => Err(NotAdded::Known),
+                Some(_) => Err(NotAdded::Changed),
+                None => s.known_hosts.push(entry).map_err(|_| NotAdded::Full),
+            }
         })
         .await;
+    if let Ok(Err(NotAdded::Changed)) = saved {
+        note.set(Note::HostKeyChanged);
+        warn_changed(&mut t, target, &fp).await.map_err(Fail::Term)?;
+        return Ok(false);
+    }
+    accepted.set(Some(*key));
     match saved {
         Ok(Ok(())) => {
             t.print(format_args!("Warning: Permanently added '{}' (ED25519) to the list of known hosts.\n", target.host))
                 .await
         }
-        Ok(Err(())) => t.write_str("Warning: known hosts list is full; key not saved ('knownhosts del').\n").await,
+        Ok(Err(NotAdded::Known | NotAdded::Changed)) => Ok(()),
+        Ok(Err(NotAdded::Full)) => t.write_str("Warning: known hosts list is full; key not saved ('knownhosts del').\n").await,
         Err(_) => t.write_str("Warning: could not save the host key to flash.\n").await,
     }
     .map_err(Fail::Term)?;
     Ok(true)
+}
+
+/// Why an accepted host key was not added to `knownhosts`.
+enum NotAdded {
+    /// It is there already.
+    Known,
+    /// The host is there with a different key.
+    Changed,
+    Full,
+}
+
+async fn warn_changed<T: Read + Write>(
+    t: &mut Term<'_, T>,
+    target: &Target<'_>,
+    fingerprint: &str,
+) -> Result<(), T::Error> {
+    t.print(format_args!(
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+         @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         The ED25519 host key for {} has changed.\n\
+         New fingerprint: {}\n\
+         If this is expected, remove the old entry with 'knownhosts del'.\n",
+        target.host, fingerprint
+    ))
+    .await
 }
 
 #[derive(Clone, Copy)]

@@ -335,3 +335,20 @@ fn edited_line_on_emulated_terminal() {
         assert_eq!((vt.cursor_y, vt.cursor_x), (ROWS - rows, 0));
     }
 }
+
+#[test]
+fn prompt_take_leaves_nothing_behind() {
+    let mut p = Prompt::<8>::new();
+    for &b in b"secret\x7f" {
+        p.feed(b);
+    }
+    assert_eq!(p.take().as_str(), "secre");
+    assert!(p.line_mut().is_empty());
+    // The erased character and the taken text are overwritten, too.
+    let buf = p.line_mut().as_ptr();
+    // SAFETY: the buffer is 8 bytes long, and `wipe` has written them all.
+    let bytes = unsafe { core::slice::from_raw_parts(buf, 8) };
+    assert_eq!(bytes, [0u8; 8]);
+    p.feed(b'a');
+    assert_eq!(p.take().as_str(), "a");
+}

@@ -23,6 +23,7 @@ use embassy_stm32::flash::{Blocking, Flash};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+use embassy_time::Timer;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -165,6 +166,16 @@ impl Store {
             self.damaged.store(false, Ordering::Relaxed);
         }
         Ok(result)
+    }
+
+    /// Save the current settings once more, over the previous copy, which
+    /// still holds what the last change replaced (an old password's hash).
+    pub async fn overwrite_old_copy(&self) -> Result<(), SaveError> {
+        // Let the other tasks catch up after the first save.
+        Timer::after_millis(50).await;
+        let mut persist = self.persist.lock().await;
+        let current = self.with(Settings::clone);
+        persist.save(&current)
     }
 
     /// `update` for changes that cannot be refused.

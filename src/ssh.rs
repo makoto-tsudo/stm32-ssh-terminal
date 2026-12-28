@@ -2,6 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
+use core::pin::pin;
 
 use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either, Either4, select, select4};
@@ -18,7 +19,7 @@ use sunset_async::{ProgressHolder, SSHServer};
 
 use crate::config::PASSWORD_MAX;
 use crate::ctx::{self, Ctx, FLUSH_TIMEOUT, MAX_SESSIONS, SessionInfo, TCP_BUF, UserName, tune_tcp};
-use crate::duplex::Duplex;
+use crate::duplex::{Duplex, Hangup};
 use crate::shell;
 
 const SSH_PORT: u16 = 22;
@@ -108,9 +109,13 @@ const CLOSE_GRACE: Duration = Duration::from_secs(3);
 /// Time from TCP accept until a shell or command has started. Without it,
 /// idle connections (before login, or logged in without a session, e.g.
 /// `ssh -N`) could hold every session slot: sunset has no auth timeout,
-/// and TCP keepalive does not end a live but silent peer. 120 s like
-/// OpenSSH's LoginGraceTime, leaving time for a first host-key prompt.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// and TCP keepalive does not end a live but silent peer. With only
+/// `MAX_SESSIONS` slots this is short, just enough for a first host-key
+/// prompt and a password; someone who keeps reconnecting still gets them.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// After the connection is gone: time for the shell to end by itself and
+/// close its own connections (`ssh`, `nc`: up to 2.5 s).
+const HANGUP_GRACE: Duration = Duration::from_secs(3);
 
 pub enum Request {
     Shell,
@@ -288,10 +293,11 @@ async fn session(
         }
     };
 
+    let hangup = Hangup::new();
     // Runs the shell / exec once a channel is ready.
     let app = async {
         let (ch, req) = chan_pipe.receive().await;
-        let mut stdio = Duplex::new(serv.stdio(ch).await?);
+        let mut stdio = Duplex::new(serv.stdio(ch).await?, &hangup);
         let name = user.borrow().clone();
         let mut tty = String::<8>::new();
         let _ = write!(tty, "ssh{}", slot);
@@ -322,11 +328,21 @@ async fn session(
         core::future::pending().await
     };
 
-    match select4(run, select(prog_loop, app), login_timeout, ctx::session_close(slot)).await {
+    let mut app = pin!(app);
+    // (`let`: drops `run` and `prog_loop`, and the locks they hold.)
+    let ended = select4(run, select(prog_loop, app.as_mut()), login_timeout, ctx::session_close(slot)).await;
+    let result = match ended {
         Either4::First(r) => r,
         Either4::Second(Either::First(r)) => r,
-        Either4::Second(Either::Second(r)) => r,
+        // The shell has ended.
+        Either4::Second(Either::Second(r)) => return r,
         Either4::Third(r) => r,
-        Either4::Fourth(()) => Ok(()),
+        // Reboot: the client has to get its FIN in time.
+        Either4::Fourth(()) => return Ok(()),
+    };
+    if started.get() {
+        hangup.set();
+        let _ = with_timeout(HANGUP_GRACE, app).await;
     }
+    result
 }
